@@ -56,6 +56,7 @@ therefore runs a fixed delay of N pictures: sample n shows picture n-N.
 
 ## Known issues
 - (Fixed in 17c: the statistics banner said "v15".)
+- 17f (G3 paint path: 16-bit RGB first in Thousands, G3 writer, G3 skip levels): see `DECODER-17F.md`.
 - FFmpeg 0.8's IDCT can read past a table on corrupt streams (found with AddressSanitizer;
   no crash seen).
 - An old 16-series test component must never be used with this library (the picture

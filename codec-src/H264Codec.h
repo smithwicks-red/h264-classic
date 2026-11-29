@@ -19,7 +19,7 @@
    expression, so only #ifdef here (b22 guest build). Consequence: -DH264_BACKEND_AVCDEC=0
    must not be passed; leave it undefined for the h264bsd build. */
 #ifdef H264_BACKEND_AVCDEC
-#define kH264CodecVersion       0x00010011  /* 17 / 17b / 17c guest build */
+#define kH264CodecVersion       0x00010011  /* 17 / 17b / 17c / 17d / 17e / 17f (number unchanged: see above) */
 #else
 #define kH264CodecVersion       0x00010000  /* 1.0.0, bump as we go (16t test build: 0x00010010) */
 #endif

@@ -52,12 +52,14 @@ typedef const unsigned char *ConstStr255Param;
 #define noErr                   0
 #define paramErr              (-50)
 #define fnfErr                (-43)
+#define eofErr                (-39)
 #define memFullErr           (-108)
 #define badFormat           (-2002)
 #define internalComponentErr (-2070)
 
 /* ---------------- File Manager / Folder Manager ---------------- */
 typedef struct { short vRefNum; long parID; Str255 name; } FSSpec;
+#define fsRdPerm     1   /* v17f */
 #define fsWrPerm     2
 #define fsFromStart  1
 #define fsFromLEOF   2
@@ -70,6 +72,42 @@ static long  gHostFileCalls = 0;     /* every File Manager call the codec makes 
 static FILE *gHostLogOut    = NULL;  /* where log text goes (stderr by default) */
 static FILE *gRef[8];
 
+/* v17f: the "H264 G3 Mode" file. H264_HOST_G3MODE=0/1/2 (or any other text):
+   the desktop file exists and holds that text; =none: no file anywhere.
+   UNSET: the file holds "0" -- so every pre-17f suite runs with G3 mode off,
+   exactly as 17e ran, although this host has no AltiVec. The share copy
+   ("share:H264 G3 Mode") never exists here. */
+static char gHostG3Dummy;
+#define HOST_G3_FILE ((FILE *)&gHostG3Dummy)
+static int HostIsG3File(const unsigned char *name)
+{
+    return (name[0] == 12 && memcmp(name + 1, "H264 G3 Mode", 12) == 0) ||
+           (name[0] == 18 && memcmp(name + 1, "share:H264 G3 Mode", 18) == 0);
+}
+static int HostHex(int c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
+/* H264_HOST_G3MODE_HEX=EFBBBF31 (v17f2): the file holds exactly these bytes (empty string: an empty file).
+   Returns the length, -1 = no file. Otherwise H264_HOST_G3MODE as before (one character). */
+static int HostG3Bytes(unsigned char *out)
+{
+    const char *h = getenv("H264_HOST_G3MODE_HEX"), *e;
+    int n = 0;
+    if (h != NULL)
+    {
+        for (; h[0] && h[1] && n < 64; h += 2) out[n++] = (unsigned char)(HostHex(h[0]) * 16 + HostHex(h[1]));
+        return n;
+    }
+    e = getenv("H264_HOST_G3MODE");
+    if (e == NULL) { out[0] = '0'; return 1; }
+    if (strcmp(e, "none") == 0 || e[0] == 0) return -1;
+    out[0] = (unsigned char)e[0];
+    return 1;
+}
+static char HostG3Content(void)   /* 0 = no file (kept for the callers below) */
+{
+    unsigned char b[64];
+    int n = HostG3Bytes(b);
+    return n < 0 ? 0 : (char)1;
+}
 static OSErr FSMakeFSSpec(short v, long d, ConstStr255Param name, FSSpec *spec)
 {
     int isLog;
@@ -80,6 +118,7 @@ static OSErr FSMakeFSSpec(short v, long d, ConstStr255Param name, FSSpec *spec)
     isLog = (name[0] >= 13 && memcmp(name + 1, "share:h264log", 13) == 0) ||
             (name[0] == 16 && memcmp(name + 1, "H264 Decoder Log", 16) == 0);
     if (isLog) return (OSErr)(gHostLogExists ? noErr : fnfErr);
+    if (HostIsG3File(name)) return (OSErr)(HostG3Content() != 0 && name[0] == 12 ? noErr : fnfErr);
     return fnfErr;      /* dump files: "not there yet" */
 }
 static OSErr FSpCreate(const FSSpec *s, OSType c, OSType t, short script)
@@ -92,6 +131,13 @@ static OSErr FSpOpenDF(const FSSpec *s, char perm, short *refNum)
     gHostFileCalls++;
     for (slot = 1; slot < 8 && gRef[slot] != NULL; slot++) ;
     if (slot == 8) return -42;
+    if (HostIsG3File(s->name))
+    {
+        if (HostG3Content() == 0) return fnfErr;
+        gRef[slot] = HOST_G3_FILE;
+        *refNum = (short)slot;
+        return noErr;
+    }
     if ((n >= 13 && memcmp(s->name + 1, "share:h264log", 13) == 0) ||
         (n == 16 && memcmp(s->name + 1, "H264 Decoder Log", 16) == 0))
     {
@@ -123,9 +169,24 @@ static OSErr FSWrite(short r, long *count, const void *buf)
     else fwrite(buf, 1, (size_t)*count, gRef[r]);
     return noErr;
 }
+static OSErr FSRead(short r, long *count, void *buf)   /* v17f: only the G3 mode file is read */
+{
+    unsigned char b[64];
+    int n;
+    gHostFileCalls++;
+    if (gRef[r] != HOST_G3_FILE || *count < 1) { *count = 0; return -39; }
+    n = HostG3Bytes(b);
+    if (n < 0) n = 0;
+    if (n > *count) n = (int)*count;
+    memcpy(buf, b, (size_t)n);
+    if (n < *count) { *count = n; return -39; }   /* a short read: eofErr with the count, as the Mac does */
+    *count = n;
+    return noErr;
+}
 static OSErr FSClose(short r)
 {
     FILE *logf = gHostLogOut ? gHostLogOut : stderr;
+    if (gRef[r] == HOST_G3_FILE) { gRef[r] = NULL; return noErr; }
     if (gRef[r] != logf && gRef[r] != NULL) fclose(gRef[r]);
     gRef[r] = NULL;
     return noErr;
