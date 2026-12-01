@@ -112,6 +112,37 @@ the Mac with StuffIt Expander.
 
 ## Known issues
 
+### `.mp4` files fail with QuickTime error -8971
+
+QuickTime 6 opens `.mp4` files with its own MPEG-4 importer, which
+predates H.264. That importer builds the video track but drops the
+`avcC` box, which holds the stream's setup data (SPS/PPS). Without it
+the decoder cannot start, and QuickTime reports **-8971**
+(`codecExtensionNotFoundErr`).
+
+The video itself is fine; only the container needs changing. Any of
+these works:
+
+- **On a modern machine:** rewrap without re-encoding:
+  `ffmpeg -i movie.mp4 -c copy -f mov movie.mov`
+- **On the Mac:** run the file through `mp4fixer`, which writes a
+  QuickTime-friendly `.mov` (brand patch plus an AAC sound
+  description QuickTime 6 understands).
+- **Export** the movie as a QuickTime `.mov` from a newer QuickTime
+  or another tool.
+
+Simply renaming `.mp4` to `.mov` is **not** enough: QuickTime's MOV
+parser also checks the file's `ftyp` brand and rejects the file.
+
+### Performance on G3 machines
+
+On a G3 (no AltiVec), 640-wide Main/High-profile video sits right
+at the edge of real time. The decoder drops frames to keep sync, so
+expect some stutter. For smooth playback, use Thousands of colours
+with G3 mode on, or re-encode to about 480×270 (or 512×288 Baseline).
+
+### Other
+
 - Our test Pismo locked up several times after long full-load playback, also with
   QuickTime's own MPEG-4 decoder and after playback had ended; we believe it is that
   machine (RAM or heat) and are checking. If 1.0 misbehaves on a G3 where 17f did not,
