@@ -38,6 +38,8 @@
                        over every frame in order, as soon as it is due and
                        the previous call has returned (the model the
                        Pismo logs fit)
+      --sim-nonref MS  with --sim (AVCDecLib build): decode cost of a disposable
+                       (non-reference) sample, MS instead of DECODE_MS
       --qt-frametime   with --sim: pass frameTime (time base + rate) as the
                        documentation describes. Default is what QuickTime
                        6.0.3 was measured to pass: only syncFrameTime.
@@ -94,6 +96,8 @@ static int   gTainted;        /* a picture since the last key frame was not debl
    codec sees time pass INSIDE the call, as on a real Mac. */
 static int    gSim;
 static double gSimDecodeUs, gSimBlitUs;
+static double gSimNonRefUs = -1;   /* --sim-nonref: decode cost of a disposable sample; <0 = same as reference */
+static double gSimCostUs;          /* cost charged for the sample being decoded (AVCDecLib path) */
 static void HostSimBlit(void) { if (gSim) gFakeClock += (UInt32)gSimBlitUs; }
 #define H264_HOST_BLIT_HOOK() HostSimBlit()
 
@@ -189,7 +193,20 @@ static long Harness_peek_lowest(AVCDecContext *c, AVCDecPicture *p, long *poc)
 /* v17c: queries (they touch no picture): the picture the last picture call
    returned stays readable across them, everything else stays poisoned. */
 #define HP_KEEP (gHPKeepValid ? &gHPKeep : NULL)
-static long Harness_set_skip(AVCDecContext *c, long a, long b) { long r; HP_Unpoison(); r = avcdec_set_skip(c, a, b); HP_After(HP_KEEP); return r; }
+/* v17f: remember the loop-filter skip the codec asked for (cost model, taint, schedule). */
+static long gHostLF, gHostL2Taint;
+static double gSimSkipCost = 1.0;   /* --sim-skipcost: decode cost factor of a picture decoded without the loop filter */
+static char gSkipSched[4096]; static size_t gSkipSchedLen; static long gSkipCalls;
+static long Harness_set_skip(AVCDecContext *c, long a, long b)
+{
+    long r;
+    gSkipCalls++;
+    if (gSkipSchedLen + 32 < sizeof(gSkipSched))
+        gSkipSchedLen += (size_t)sprintf(gSkipSched + gSkipSchedLen, " %ld:%ld", gCurCall, a);
+    if (b != 0) { fprintf(stderr, "[harness] set_skip with skip_frame %ld\n", b); exit(3); }
+    gHostLF = a;
+    HP_Unpoison(); r = avcdec_set_skip(c, a, b); HP_After(HP_KEEP); return r;
+}
 static long Harness_get_delay(AVCDecContext *c) { long r; HP_Unpoison(); r = avcdec_get_delay(c); HP_After(HP_KEEP); return r; }
 static long Harness_set_delay(AVCDecContext *c, long n) { long r; HP_Unpoison(); r = avcdec_set_delay(c, n); HP_After(HP_KEEP); return r; }
 static long Harness_held(AVCDecContext *c) { long r; HP_Unpoison(); r = avcdec_held(c); HP_After(HP_KEEP); return r; }
@@ -205,6 +222,22 @@ static long Harness_avc_decode(AVCDecContext *c, const unsigned char *d, long n,
 {
     long r;
     HP_Unpoison();
+    if (gSim)
+    {
+        /* per-type cost: a sample whose slices all have nal_ref_idc 0 (4-byte length prefixes) is disposable */
+        long pos = 0, sl = 0, rf = 0;
+        while (pos + 5 <= n)
+        {
+            unsigned long nl = ((unsigned long)d[pos] << 24) | ((unsigned long)d[pos+1] << 16) | ((unsigned long)d[pos+2] << 8) | d[pos+3];
+            int t = d[pos+4] & 31;
+            if (t >= 1 && t <= 5) { sl++; if (d[pos+4] & 0x60) rf++; }
+            if (nl == 0 || (long)nl > n - pos - 4) break;
+            pos += 4 + (long)nl;
+        }
+        gSimCostUs = (gSimNonRefUs >= 0 && sl > 0 && rf == 0) ? gSimNonRefUs : gSimDecodeUs;
+        /* v17f: a picture decoded without the loop filter (level 2: all; level 1: disposable only) */
+        if (gHostLF == 2 || (gHostLF == 1 && sl > 0 && rf == 0)) gSimCostUs *= gSimSkipCost;
+    }
     r = avcdec_decode_sample(c, d, n, p);
     gDecodeCalls++;
     if (gFailEvery > 0 && gDecodeCalls % gFailEvery == 0) r = -1;   /* --fail-every */
@@ -216,8 +249,18 @@ static long Harness_avc_decode(AVCDecContext *c, const unsigned char *d, long n,
             long w = p->width >> (k ? 1 : 0), h = p->height >> (k ? 1 : 0);
             for (y = 0; y < h; y++) fwrite(p->plane[k] + y * p->stride[k], 1, (size_t)w, gOut);
         }
-        if (gSim) gFakeClock += (UInt32)gSimDecodeUs;
-        if (gIndex) { int nd = gHostNoDeblock ? *gHostNoDeblock : 0; fprintf(gIndex, "%ld %ld %d %d\n", gCurCall, gCurSample, nd, nd); }
+        if (gSim) gFakeClock += (UInt32)gSimCostUs;
+        if (gIndex)
+        {
+            /* 17e: the noDeblock flag in both columns. v17f adds the G3 level:
+               level >= 1 marks the picture; level 2 also taints every picture
+               up to the next key frame (an unfiltered reference). */
+            int nd = gHostNoDeblock ? *gHostNoDeblock : 0;
+            if (gIsKey != NULL && gIsKey[gCurSample]) gHostL2Taint = 0;
+            if (gHostLF == 2) gHostL2Taint = 1;
+            if (gHostLF > 0) nd = 1;
+            fprintf(gIndex, "%ld %ld %d %d\n", gCurCall, gCurSample, nd, nd || gHostL2Taint);
+        }
         gPicsThisCall++;
         gPicsTotal++;
     }
@@ -225,10 +268,13 @@ static long Harness_avc_decode(AVCDecContext *c, const unsigned char *d, long n,
     return r;
 }
 #define H264_HOST_AVC_DECODE Harness_avc_decode
+#else
+static long gFailEvery;   /* 17f: the h264bsd build failed to compile without this */
 #endif
 
 /* gcc has no "\p" Pascal strings: spell the length byte (16) out. */
 #define kLogFallbackName ((ConstStr255Param)"\020H264 Decoder Log")
+#define kG3ModeFallbackName ((ConstStr255Param)"\014H264 G3 Mode")   /* v17f */
 
 /* ---- the code under test: the whole file ---- */
 #include "H264Codec.c"
@@ -296,6 +342,10 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[a], "--tempfail")) gHostTempFail = 1;
         else if (!strcmp(argv[a], "--corrupt") && a + 2 < argc) { corruptSeed = atoi(argv[++a]); corruptPermille = atoi(argv[++a]); }
         else if (!strcmp(argv[a], "--sim") && a + 2 < argc) { sim = 1; simDecodeMs = atof(argv[++a]); simBlitMs = atof(argv[++a]); }
+        else if (!strcmp(argv[a], "--sim-nonref") && a + 1 < argc) gSimNonRefUs = atof(argv[++a]) * 1000.0;
+#if defined(H264_BACKEND_AVCDEC) && H264_BACKEND_AVCDEC
+        else if (!strcmp(argv[a], "--sim-skipcost") && a + 1 < argc) gSimSkipCost = atof(argv[++a]);
+#endif
         else if (!strcmp(argv[a], "--qt-frametime")) qtFrameTime = 1;
         else if (!strcmp(argv[a], "--keep-going")) keepGoing = 1;
         else if (!strcmp(argv[a], "--prebuf-first")) preBufFirst = 1;
@@ -417,6 +467,15 @@ int main(int argc, char **argv)
     glob = (H264GlobalsPtr)gHostInstanceStorage;
     gHostNoDeblock = (unsigned char *)&glob->noDeblock;
     rc = H264CodecPreDecompress(glob, &p);
+    if (getenv("H264_HOST_SHOWLIST") != NULL && p.wantedDestinationPixelTypes != NULL)
+    {   /* v17f: the pixel-type list PreDecompress offered, in order */
+        OSType *l = *p.wantedDestinationPixelTypes; int k;
+        fprintf(stderr, "[harness] offered:");
+        for (k = 0; k < 5 && l[k] != 0; k++)
+            if (l[k] < 256) fprintf(stderr, " %u", (unsigned)l[k]);
+            else fprintf(stderr, " '%c%c%c%c'", (int)(l[k] >> 24), (int)(l[k] >> 16 & 255), (int)(l[k] >> 8 & 255), (int)(l[k] & 255));
+        fprintf(stderr, "\n");
+    }
     if (rc != noErr && keepGoing)
         fprintf(stderr, "[harness] PreDecompress returned %d; calling BandDecompress anyway (--keep-going)\n", (int)rc);
     else if (rc != noErr)
@@ -623,6 +682,14 @@ int main(int argc, char **argv)
                    lag * 1000.0, maxLag * 1000.0,
                    glob->statLateCalls, glob->statBlitSkips, glob->statDeblockOffs,
                    glob->statNoDeblockPics, glob->statIDRWaits, glob->statDroppedCalls, glob->statNonRefSkips);
+#if defined(H264_BACKEND_AVCDEC) && H264_BACKEND_AVCDEC
+        /* v17f: the G3 skip ladder, only when G3 mode is on (old outputs unchanged) */
+        if (glob->g3Mode)
+            printf("g3 level at end %ld max %ld ups %lu downs %lu backoffs %lu calls L0/L1/L2/L3a/L3b %lu/%lu/%lu/%lu/%lu skip-pics %lu set_skip calls %ld seek-resets %lu b-drops %lu jumps catch-up %lu seek %lu clamps %ld | schedule (call:level)%s\n",
+                   glob->g3Level, glob->statG3MaxLevel, glob->statG3Ups, glob->statG3Downs, glob->statG3Backoffs,
+                   glob->statG3LevelCalls[0], glob->statG3LevelCalls[1], glob->statG3LevelCalls[2], glob->statG3LevelCalls[3], glob->statG3LevelCalls[4],
+                   glob->statG3SkipPics, gSkipCalls, glob->statG3Seeks, glob->statG3BDrops, glob->statG3JumpsCatchUp, glob->statG3JumpsSeek, glob->g3Clamped, gSkipSchedLen ? gSkipSched : " none");
+#endif
     }
 
     {

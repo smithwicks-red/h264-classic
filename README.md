@@ -10,67 +10,66 @@ C decoder, wrapped as a QuickTime image decompressor component and built with
 CodeWarrior Pro 8.3 under Mac OS 9. As far as we know nothing else like it
 exists for Mac OS 9.
 
-## New: decoder 17d (Main/High profile and B-frames)
+## 1.0: one decoder for G3 and G4
 
-**Decoder 17d** is the first binary release that plays **Main and High profile** H.264,
-with B-frames, CABAC and the 8x8 transform. It comes as two files that both go in
-System Folder:Extensions:
+**H264 Classic 1.0** plays **Baseline, Main and High profile** H.264 (8-bit 4:2:0,
+progressive, B-frames, CABAC, 8x8 transform) in QuickTime 6 on Mac OS 9, on a G4 and on
+a G3. Two files, both in System Folder:Extensions:
 
 | File | What it is | Licence |
 |---|---|---|
-| **H264 Decoder 17d** | The QuickTime 6 decompressor component, version 0x00010011 (65553). | MIT (no h264bsd code; built with h264bsd's `basetype.h` typedefs, notice kept) |
-| **AVCDecLib** | A separate CFM shared library ('shlb'): FFmpeg 0.8.15's H.264 decoder, cut down to H.264 only, with AltiVec code chosen at run time. Version 0x00080F02 (r2). | LGPL 2.1 or later |
+| **H264 Decoder 1.0** | The QuickTime 6 decompressor component (build 17g), version 0x00010011 (65553). | MIT (no h264bsd code; built with h264bsd's `basetype.h` typedefs, notice kept) |
+| **AVCDecLib** | A separate CFM shared library ('shlb'): FFmpeg 0.8.15's H.264 decoder, cut down to H.264 only, with AltiVec code chosen at run time. Version 0x00080F02 (r2), unchanged since 17d. | LGPL 2.1 or later |
 
-- Plays Baseline, Main and High profile, 8-bit 4:2:0, in QuickTime 6 on Mac OS 9.2.2.
-- **640x480 needs a G4 with AltiVec.** On a Mac mini G4 (1.25 GHz) decoder 17 played
-  High 640x480 with B-frames at about 15.6 ms per frame, 320x240 at about 5 ms.
-  A G3 is untested (a PowerBook G3 test is pending).
-- **Memory:** QuickTime Player's standard partition is too small for 640x480 Main/High
-  with B-frames; when it runs out it warns "running low on memory" and can freeze the
-  whole Mac. Give QuickTime Player about 32 MB (Get Info > Memory: preferred 32768 K,
-  minimum 16384 K; 24576 K on a Mac short of RAM).
+- **Remove any older `H264 Decoder ...` from Extensions first** (17d/17e/17f or v15): 1.0
+  keeps the same version number, and if two are installed the first one loaded wins silently.
+- **G4:** the AltiVec library and 17d's output path. A Mac mini G4 (1.25 GHz) plays High
+  640x480 with B-frames at about 15.6 ms per frame, 320x240 at about 5 ms.
+- **G3: G3 mode switches on by itself** (no AltiVec): 16-bit output at Thousands of colours,
+  a G3-tuned colour converter, and skip levels (loop filter, then steady B-frame thinning)
+  when the decoder falls behind. On a 500 MHz PowerBook G3, 320x240 plays at full or near
+  full rate; 640x480 manages about 9-12 painted frames per second, limited by how fast the
+  machine can write to its screen. An optional `H264 G3 Mode` file overrides it.
+- **Memory:** give QuickTime Player about 32 MB for 640x480 Main/High with B-frames
+  (Get Info > Memory: preferred 32768 K, minimum 16384 K; 24576 K on a Mac short of RAM).
+  Too little memory makes QuickTime warn "running low on memory" and can freeze the Mac.
 - B-frames on QuickTime 6, by design: plain files lose their last N pictures (N = the
   stream's reorder delay, usually 1 or 2), and files with negative `ctts` offsets play
   N frames late. [Classic Media Center](https://github.com/smithwicks-red/classic-media-center)
   rewrites such files so that neither happens. Details: [`docs/DECODER-17.md`](docs/DECODER-17.md).
-- New in 17d over 17c: the AVCDecLib build references no h264bsd code at all (every
-  h264bsd call, member and include is behind `#if !H264_BACKEND_AVCDEC`), so the
-  CodeWarrior project builds with all `decoder-src/*.c` removed; the log banner says
-  `v17d`. Decoding is bit-identical to 17c.
-- New in 17c over 17/17b: two new log lines, `STATS avg/max us in blit`, time the drawing
-  apart from the decoding; `H264Codec.h` builds under Rez (`#ifdef H264_BACKEND_AVCDEC`);
-  a compile-time switch `kOfferRGB32` (default on, as before).
-- Release notes: [`docs/RELEASE_NOTES-17d.md`](docs/RELEASE_NOTES-17d.md)
-  (17c: [`docs/RELEASE_NOTES-17c.md`](docs/RELEASE_NOTES-17c.md), never released as a binary).
-- **Classic Media Center**, the Internet Archive browser that streams films (https
-  included, through an in-app proxy) into QuickTime Player with this decoder, now lives in
-  its own repository: [smithwicks-red/classic-media-center](https://github.com/smithwicks-red/classic-media-center).
+- Release notes: [`docs/RELEASE_NOTES-1.0.md`](docs/RELEASE_NOTES-1.0.md). G3 mode and the
+  log lines: [`docs/DECODER-17F.md`](docs/DECODER-17F.md), [`docs/DECODER-17G.md`](docs/DECODER-17G.md).
+  Earlier: [17d](docs/RELEASE_NOTES-17d.md), [17c](docs/RELEASE_NOTES-17c.md).
+- **Classic Media Center**, the browser that streams films from the Internet Archive, NASA,
+  PeerTube and YouTube (https included, through an in-app proxy) into QuickTime Player with
+  this decoder, lives in its own repository:
+  [smithwicks-red/classic-media-center](https://github.com/smithwicks-red/classic-media-center).
 
 **AVCDecLib's source.** `avcdeclib/` holds everything we wrote for the library (API,
-shims, libc, scripts, configuration and our patches to FFmpeg). The release assets also
+shims, libc, scripts, configuration and our patches to FFmpeg). The 17d release assets
 carry the complete corresponding source as one tarball (`b21a-avcdeclib-r2-src.tgz`:
 the patched FFmpeg 0.8.15 tree, the five libgcc objects, MakePEF), with the LGPL text,
-rebuild notes and how to swap in your own build. The FFmpeg tree itself (36 MB
-unpacked) is not kept in this repository.
+rebuild notes and how to swap in your own build; the library is unchanged in 1.0. The
+FFmpeg tree itself (36 MB unpacked) is not kept in this repository.
 
-The rest of this page describes the released v15 kit.
+The sections below also cover the older h264bsd decoder (v15) and its tools.
 
 ## What is in this release
 
 | Part | Version | Status |
 |---|---|---|
-| **H264 Decoder** (system extension, one file) | v15 | The main thing. Tested in an emulator and on a Mac mini G4. |
+| **H264 Decoder 1.0** + **AVCDecLib** | 1.0 (build 17g) + r2 | The main thing: Baseline, Main and High, G3 and G4. |
+| **H264 Decoder** (h264bsd, one file) | v15 | Baseline only. Kept for reference; 1.0 replaces it. |
 | **mp4fixer** (application) | from the v14 kit | Converts a standard `.mp4` into a `.mov` QuickTime 6 will open, with sound. |
 | **H264 Stream** (application) | 1.2 | **Experimental.** Plays an `.mp4` straight from a plain `http://` address. |
 
-Ready-to-use binaries are in the release assets as BinHex (`.hqx`) files
-and as an HFS disk image (`H264 Kit.dsk`), with a `READ ME FIRST.txt` for
-the Mac side. Decode the `.hqx` files on the Mac with StuffIt Expander.
+Ready-to-use binaries are in the release assets as BinHex (`.hqx`) files. Decode them on
+the Mac with StuffIt Expander.
 
 ## Requirements
 
 - A **PowerPC** Mac (G3 or G4). Not 68k, not Carbon/Mac OS X.
-- **Mac OS 9.2.2.** Earlier versions are untested.
+- **Mac OS 9.2.2** (also seen working on 9.1 on a PowerBook G3).
 - **QuickTime 6.0.3**, the last QuickTime for Mac OS 9. Earlier QuickTime is
   untested.
 - StuffIt Expander, to decode the `.hqx` files.
@@ -78,19 +77,15 @@ the Mac side. Decode the `.hqx` files on the Mac with StuffIt Expander.
 ## Limits
 
 - **Profiles depend on which decoder you install.**
-  - **Decoder 17d + AVCDecLib** plays Baseline, Main and High (8-bit 4:2:0,
-    progressive). In 17d **every** film, Baseline included, is decoded by
-    AVCDecLib: h264bsd is not in the 17d component at all (it is chosen at
-    build time, `H264_BACKEND_AVCDEC`). Without AVCDecLib installed, 17d
-    shows a black picture with sound and logs "AVCDecLib not found".
-  - **The h264bsd decoder** (`H264 Decoder`, v15 and earlier) is Baseline
-    only: no CABAC, no B-frames, no 8x8 transform. It recognises Main/High
-    files and declines them. Baseline sources include the Internet Archive's
-    "512Kb MPEG4" derivatives, YouTube's old 360p MP4 (format 18) and many
-    older phones.
-  - **H264 Stream 1.2** still checks for Baseline and refuses Main/High
-    films, even when 17d is installed. Use
-    [Classic Media Center](https://github.com/smithwicks-red/classic-media-center)
+  - **H264 Decoder 1.0 + AVCDecLib** plays Baseline, Main and High (8-bit 4:2:0,
+    progressive). **Every** film, Baseline included, is decoded by AVCDecLib: h264bsd is
+    not in the component at all (it is chosen at build time, `H264_BACKEND_AVCDEC`).
+    Without AVCDecLib installed, it shows a black picture with sound and logs
+    "AVCDecLib not found". 10-bit, 4:2:2/4:4:4 and interlaced video are not supported.
+  - **The h264bsd decoder** (`H264 Decoder`, v15 and earlier) is Baseline only: no CABAC,
+    no B-frames, no 8x8 transform. It recognises Main/High files and declines them.
+  - **H264 Stream 1.2** still checks for Baseline and refuses Main/High films, even with
+    1.0 installed. Use [Classic Media Center](https://github.com/smithwicks-red/classic-media-center)
     for Main/High films.
 - **Plain HTTP only** (H264 Stream). QuickTime 6 has no TLS, so it cannot
   fetch `https://` media. H264 Stream fetches only the movie's index over
@@ -100,27 +95,29 @@ the Mac side. Decode the `.hqx` files on the Mac with StuffIt Expander.
   QuickTime 6's MPEG-4 importer predates H.264 and throws away the part of
   the file the decoder needs (error -8971). mp4fixer makes QuickTime use its
   movie parser instead, and fixes the AAC sound description.
-- **Speed.** About 6-7 ms per frame at 320x240 on a Mac mini G4. A 500 MHz
-  G3 has little headroom: v13 managed 29.4 of 29.97 fps in Thousands of colours on
-  a PowerBook G3 (Pismo) and about 21.6 fps in Millions.
+- **Speed on a G3.** On a 500 MHz PowerBook G3, 320x240 is fine; 640x480 Main/High paints
+  about 9-12 frames per second (screen-write bound), with the skip levels trading
+  sharpness and frames for smoothness. Prefer 320x240 to 480x360 on a G3.
 
 ## What it was tested on
 
-- **QEMU** Mac OS 9.2.2 emulator (UTM on an Apple Silicon Mac): v15 and
-  H264 Stream 1.2, including bit-exact checks of every decoded picture
-  against FFmpeg via the host harness in `tools/host/`.
-- **Mac mini G4**, Mac OS 9.2.2, QuickTime 6.0.3: v15 decoder and H264
-  Stream 1.1 streaming from archive.org.
-- **PowerBook G3 (Pismo)**: decoder **v13** only. v15 has not yet been run
-  on a G3. Reports welcome.
+- **QEMU** Mac OS 9.2.2 emulator (UTM on an Apple Silicon Mac): 1.0 (build 17g) with G3
+  mode forced on and off, every picture of the kit clip bit-exact; earlier builds and
+  H264 Stream 1.2 the same way, checked against FFmpeg via the host harness in `tools/host/`.
+- **Mac mini G4**, Mac OS 9.2.2, QuickTime 6.0.3: the 17d release, streaming and local
+  Main/High films. 1.0's G4 path is host-proven identical to it apart from statistics lines.
+- **PowerBook G3 (Pismo)**, Mac OS 9.1: G3 mode and 16-bit output (build 17f), frame rates
+  above, a 13-minute 640x360 Main film played to the end. Builds 17g's 64-bit stores and
+  B-frame thinning have not yet run on a real G3.
 
 ## Known issues
 
-- **Seeking straight onto a key frame** (found just before release, with
-  the new test clip): after a jump that lands exactly on a key frame, the
-  following frames up to the next key frame can show small decoding errors.
-  Normal playback from the start is unaffected. A fix is planned for v16.
-- The decoder's speed on a G3 has not been measured since v13.
+- Our test Pismo locked up several times after long full-load playback, also with
+  QuickTime's own MPEG-4 decoder and after playback had ended; we believe it is that
+  machine (RAM or heat) and are checking. If 1.0 misbehaves on a G3 where 17f did not,
+  put `1n` in an `H264 G3 Mode` file (turns off the 64-bit stores) and send a report.
+- v15 (h264bsd) only: after a seek that lands exactly on a key frame, the following frames
+  up to the next key frame can show small decoding errors.
 
 ## How to build
 
@@ -161,11 +158,11 @@ the QuickTime 6 SDK for Mac OS from a classic Mac software archive.
    (it adds the `'thng'` resource and points the code fragment at the
    dispatcher; see its header).
 
-### Decoder 17d (`H264 Decoder 17d`, AVCDecLib backend)
+### H264 Decoder 1.0 (build 17g, AVCDecLib backend)
 
 Same project as above, with the backend switched to AVCDecLib:
 
-1. Put `#define H264_BACKEND_AVCDEC 1` before anything else in `H264Codec.c` (the 17c/17d
+1. Put `#define H264_BACKEND_AVCDEC 1` before anything else in `H264Codec.c` (the 17c-17g
    release builds did exactly this; a prefix file works too). Leave the macro
    **undefined** for the h264bsd build: `H264Codec.h` is also read by Rez, which only
    understands `#ifdef` there, so `-DH264_BACKEND_AVCDEC=0` would select the wrong
@@ -175,7 +172,7 @@ Same project as above, with the backend switched to AVCDecLib:
    still needed them). Keep `decoder-src/` on the access path for `basetype.h`, and
    `AVCDecAPI.h` too.
 3. Make, then wrap the output with the version in the `'thng'` resource:
-   `H264_THNG_VERSION=0x00010011 python3 tools/kit/make_onefile.py "H264 Decoder" OUTDIR "H264 Decoder 17d"`
+   `H264_THNG_VERSION=0x00010011 python3 tools/kit/make_onefile.py "H264 Decoder" OUTDIR "H264 Decoder 1.0"`
 4. AVCDecLib is built separately with Retro68: see [`avcdeclib/README.md`](avcdeclib/README.md).
 
 ### mp4fixer
@@ -206,7 +203,11 @@ Python 3 and C tools that run on a modern machine:
 
 - `tools/host/` builds the whole of `H264Codec.c` against a stand-in for
   the Toolbox and checks every decoded picture against FFmpeg
-  (`run_all.sh MOVIE`).
+  (`run_all.sh MOVIE`); `g3_suite.sh`, `g3_bdrop.sh` and `stats_test.sh` prove G3 mode
+  (skip levels, jump classes, B-frame thinning, statistics) against a simulated clock.
+- `tools/rgb16_test/` proves the G3 colour converter bit-exact with the reference, with
+  guard pages and the alignment sanitizer, on x86 and (if installed) a PowerPC 750 under
+  `qemu-ppc`.
 - `tools/kit/` makes the `.hqx` files and the HFS disk image (`make_kit.py`
   needs `pip install machfs`).
 - `tools/h264stream_hosttest.c` runs the real `H264Stream.c` against a fake

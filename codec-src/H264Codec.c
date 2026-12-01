@@ -552,6 +552,8 @@ struct H264Globals {
     unsigned long       statBlitMicros;     /* v17c: total us inside the destination writer */
     unsigned long       statBlitMaxMicros;  /* v17c: slowest timed blit */
     unsigned long       statFirstPicLo;
+    unsigned long       statFirstPicHi, statLastPicHi;   /* v17f2: full 64-bit wall clock */
+    double              statGapMicrosD;     /* v17f2: sum of gaps, no 32-bit wrap */
     unsigned long       statLastPicLo;
     unsigned long       statRepeats;        /* calls that re-blitted the last picture */
     unsigned long       statDecodeErrors;   /* NALs or samples h264bsd rejected */
@@ -585,6 +587,52 @@ struct H264Globals {
     unsigned long       statNoDeblockPics;  /* pictures finished without the filter */
     unsigned long       statIDRWaits;       /* times we gave up and waited for a key frame */
     unsigned long       statDroppedCalls;   /* samples not decoded while waiting */
+
+    /* v17e-stats (statistics only, no effect on decoding): time of the
+       library decode call itself (avcdec_decode_sample, no blit, no
+       copy), split reference / disposable; lateness at each reset. */
+    unsigned long       statDecRefN, statDecRefMicros, statDecRefMax;
+    unsigned long       statDecNonN, statDecNonMicros, statDecNonMax;
+    unsigned long       statRstLateN;       /* resets that had a lateness */
+    long                statRstLateMin, statRstLateMax;
+    unsigned long       statRstLateSum;
+    long                curLateMs;          /* this call's lateness, if curLateOk */
+    Boolean             curLateOk;
+
+    /* ---- v17f: G3 mode (see "G3 mode" below H264HasAltiVec) ---- */
+    Boolean             g3Decided;          /* g3Mode/g3Setting are valid */
+    Boolean             g3Mode;             /* this instance runs the G3 paint/skip path */
+    short               g3Setting;          /* "H264 G3 Mode" said 0/1/2; -1 no file / unreadable */
+    Boolean             g3Rgb16First;       /* the last PreDecompress offered 16-bit RGB first */
+    long                g3Level;            /* decode skip level 0..2 (AVCDecLib set_skip) */
+    long                g3Applied;          /* skip_loop_filter last handed to set_skip, -1 none */
+    long                g3OverStreak, g3UnderStreak, g3SinceChange;
+    long                g3DownNeed;         /* calls under 0.7 x budget needed to step down */
+    unsigned long       g3Calls;            /* calls the controller has seen */
+    unsigned long       g3LastDownCall;     /* g3Calls at the last step down */
+    Boolean             g3EverDown;
+    Boolean             g3NoSkipLogged;     /* v17f2: "no set_skip" logged */
+    unsigned long       statG3Seeks;        /* v17f2: ladder resets at a jump */
+    unsigned long       g3DecUs;            /* library decode time of this call (0: none) */
+    Boolean             g3Decoded;          /* this call decoded a sample */
+    unsigned long       g3BlitUs;           /* the most recent paint */
+    unsigned long       statG3Ups, statG3Downs, statG3Backoffs;
+    unsigned long       statG3LevelCalls[5]; /* L0 L1 L2 L3a L3b */
+    unsigned long       statG3SkipPics;     /* pictures decoded at level 1 or 2 */
+    long                statG3MaxLevel;
+    /* ---- v17g ---- */
+    long                g3Clamped;          /* times the G3 writer clamped to the destination */
+    Boolean             g3ClampLogged;
+    Boolean             g3Store64Off;       /* mode file: a 'n' after the digit turns stfd off */
+    long                g3LastCatchUpCall;  /* bandCalls at the last catch-up flagged call, 0 none */
+    unsigned long       statG3JumpsCatchUp, statG3JumpsSeek;
+    Boolean             g3SkipDirty;        /* ladder reset: set_skip(0) not yet handed over */
+    long                g3DropAcc;          /* Bresenham accumulator of the B decimation */
+    unsigned long       g3DispSeen;         /* disposable samples seen (G3 mode) */
+    unsigned long       statG3BDrops;       /* disposable samples not decoded at L3 */
+    /* ---- v17f statistics ---- */
+    short               statOutFmt;         /* last destination painted: 1 y420 2 2vuy 3 RGB32 4 RGB16 */
+    unsigned long       statGapN, statGapMicros, statGapMax;   /* QuickTime's time between our calls */
 
     /* ---- timing trace (kH264TimingTrace) ---- */
     long               *trace;          /* kTraceCalls * kTraceFields longs, or NULL */
@@ -645,8 +693,35 @@ struct H264Globals {
 #endif
 };
 
+/* BEGIN stats64 (v17f2; tools/host/stats_test.c extracts this block) */
+/* (b - a) of two 64-bit Microseconds values (hi, lo), divided by d (1..65535),
+   as a 32-bit result; 0xFFFFFFFF if it does not fit. Long division in 16-bit
+   steps: no 64-bit type needed. */
+static u32 H264WideDiff(u32 aHi, u32 aLo, u32 bHi, u32 bLo, u32 d)
+{
+    u32 lo = bLo - aLo;
+    u32 hi = bHi - aHi - (u32)(bLo < aLo);
+    u32 qh = hi / d, r = hi % d, t, q1, q0;
+    t = (r << 16) | (lo >> 16);    q1 = t / d; r = t % d;
+    t = (r << 16) | (lo & 0xFFFFUL); q0 = t / d;
+    if (qh != 0) return 0xFFFFFFFFUL;
+    return (q1 << 16) | q0;
+}
+
+/* blits per wall second x 100 = blits * 10000 / centiseconds, without a
+   32-bit product (a double holds both exactly). */
+static u32 H264Fps100(u32 blits, u32 centis)
+{
+    double v;
+    if (centis == 0) return 0;
+    v = ((double)blits * 10000.0) / (double)centis;
+    if (v >= 4294967295.0) return 0xFFFFFFFFUL;
+    return (u32)v;
+}
+/* END stats64 */
+
 /* Record one picture's arrival time for the run statistics. */
-static void StatNotePicture(H264GlobalsPtr glob, unsigned long nowLo)
+static void StatNotePicture(H264GlobalsPtr glob, unsigned long nowHi, unsigned long nowLo)
 {
     if (glob->statPictures > 0 &&
         (unsigned long)(nowLo - glob->statLastPicLo) >= kStatRunGapMicros)
@@ -661,14 +736,19 @@ static void StatNotePicture(H264GlobalsPtr glob, unsigned long nowLo)
         glob->statRunPics = 0;
     }
 
-    if (glob->statPictures == 0) glob->statFirstPicLo = nowLo;
+    if (glob->statPictures == 0) { glob->statFirstPicLo = nowLo; glob->statFirstPicHi = nowHi; }
     if (glob->statRunPics == 0)  glob->statRunStartLo = nowLo;
     glob->statRunPics++;
     glob->statLastPicLo = nowLo;
+    glob->statLastPicHi = nowHi;
     glob->statPictures++;
 }
 
 static void LogPlaybackStats(H264GlobalsPtr glob);   /* defined after BandDecompress */
+static Boolean H264G3On(H264GlobalsPtr glob);          /* v17f2, used by BlitPicture */
+#if H264_BACKEND_AVCDEC
+static void H264ApplySkip(H264GlobalsPtr glob);         /* v17f, next to H264LatePolicy */
+#endif
 
 /* ------------------------------------------------------------------
    Forward declarations of the routines Base Codec calls into.
@@ -1011,6 +1091,20 @@ static void CopyPlanarYUVToPixMap(H264GlobalsPtr glob, const u8 *yuv,
     originY = (long)params->dstRect.top  - (long)params->dstPixMap.bounds.top;
     if (originX < 0 || originY < 0) return;
 
+    {
+        /* v17g: never write outside the pixmap QuickTime handed us (row, bounds, picture). */
+        long maxW = (rowBytes >> 2) - originX;
+        long maxH = (long)params->dstPixMap.bounds.bottom - (long)params->dstRect.top;
+        long bw   = (long)params->dstPixMap.bounds.right - (long)params->dstRect.left;
+        if (bw < maxW) maxW = bw;
+        if (maxW < 0) maxW = 0;
+        if (maxH < 0) maxH = 0;
+        if ((long)dstW > maxW) { dstW = (u32)maxW; glob->g3Clamped++; }
+        if ((long)dstH > maxH) { dstH = (u32)maxH; glob->g3Clamped++; }
+        if (left + dstW > srcW) { dstW = (left < srcW) ? srcW - left : 0; glob->g3Clamped++; }
+        if (top + dstH > srcH)  { dstH = (top < srcH) ? srcH - top : 0; glob->g3Clamped++; }
+        if (dstW == 0 || dstH == 0) return;
+    }
     frameBase = (u8 *)baseAddr + originY * rowBytes + originX * 4;
 
     yPlane  = sp.y;
@@ -1109,7 +1203,10 @@ static void CopyPlanarYUVToPixMap(H264GlobalsPtr glob, const u8 *yuv,
    writer; each component is cut to its top five bits (no dithering),
    and two pixels are stored as one 32-bit word.
 
-   Nothing asks for this format unless kOfferRGB16 is set -- in
+   v17f: in G3 mode PreDecompress offers this format FIRST for a 16-bit
+   destination, and BlitPicture paints it with CopyPlanarYUVToRGB16G3
+   below (bit-exact with this function, which stays as its reference).
+   Before 17f nothing asked for this format unless kOfferRGB16 was set -- in
    Thousands QuickTime has so far always taken our '2vuy' and converted
    it itself. It is here for the experiment "offer 16-bit RGB and see
    what QuickTime hands over", and because up to v13 a 16-bit RGB
@@ -1222,6 +1319,374 @@ static void CopyPlanarYUVToRGB16(H264GlobalsPtr glob, const u8 *yuv,
             yv = gYTab[yRow[0]]; p0 = H264_RGB16_FROM(yv);
             d8[0] = (u8)(p0 >> 8);
             d8[1] = (u8)p0;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------
+   v17f: the same 16-bit writer, shaped for the PowerPC 750 (G3)
+   ------------------------------------------------------------------
+   Bit-exact with CopyPlanarYUVToRGB16 above (proven on the host, x86 and
+   big-endian PowerPC under qemu: tools/rgb16_test). Same tables, same
+   arithmetic, same geometry, same treatment of odd sizes and offsets;
+   only the order of the work changes:
+
+   - Two destination rows per pass. Rows 2k and 2k+1 of the picture use
+     the same chroma row, so each Cb/Cr pair is fetched and turned into
+     rv/gu/bu ONCE for four pixels instead of twice for two (the old
+     writer reads every chroma row twice). A pass starts on an even
+     picture row; a first row on an odd picture row (odd crop top, never
+     produced by H.264 4:2:0) and a last odd row are done alone.
+   - Two pixels per 32-bit store, assembled with constant shift-and-mask
+     terms (r << 23 & 0x7C000000 ...) that CodeWarrior and gcc turn into
+     one rlwinm plus five rlwimi per word: no separate shift, mask and or.
+   - The Y and chroma rows of the NEXT pass are prefetched with dcbt, one
+     32-byte cache line ahead of where the loop reads, every 16 pixels.
+     On the host H264_DCBT is nothing.
+   - Tables: gYTab, gRVTab, gGUTab, gGVTab, gBUTab (5 x 1 KB) and gClamp
+     (1 KB): 6 KB, a fifth of the 750's 32 KB L1 data cache, so the
+     lookups stay in L1 while the source streams through.
+   - NO dcbz, deliberately: the destination may be VRAM (cache-inhibited),
+     where dcbz takes an alignment exception on the 750.
+   - kH264RGB16Store64 (default 0): four pixels per stfd through a double
+     union, for when the destination is VRAM on the PCI bus and a 64-bit
+     write is one bus beat instead of two. Used only on 8-byte-aligned
+     addresses; lfd/stfd move the 64 bits unchanged. Proven bit-exact on
+     the host like the default path. Off until the Pismo says it helps. */
+#ifndef kH264RGB16Store64
+#define kH264RGB16Store64   1   /* v17g: ON (G3 mode only); 0 = kill switch, rebuild; or 'n' in the mode file */
+#endif
+#ifndef kH264RGB16Fast
+#define kH264RGB16Fast      1   /* 0 = the 16-bit destination uses the v14 writer */
+#endif
+
+#ifdef __MWERKS__
+#define H264_DCBT(p)   __dcbt((void *)(p), 0)
+#else
+#define H264_DCBT(p)   ((void)(p))
+#endif
+
+/* A word whose bytes in memory are those of the big-endian word w. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    #define H264_BE32(w) \
+        ((((u32)(w)) >> 24) | ((((u32)(w)) >> 8) & 0xFF00UL) | \
+         ((((u32)(w)) << 8) & 0xFF0000UL) | (((u32)(w)) << 24))
+    #define H264_BE16(w) \
+        ((unsigned short)(((((u32)(w)) >> 8) & 0xFFUL) | ((((u32)(w)) & 0xFFUL) << 8)))
+#else
+    #define H264_BE32(w)   ((u32)(w))
+    #define H264_BE16(w)   ((unsigned short)(w))
+#endif
+
+/* Two 5-5-5 pixels from six clamped 8-bit components, as one big-endian
+   word: x RRRRR GGGGG BBBBB x RRRRR GGGGG BBBBB. Each term is a rotate
+   and mask of one byte into its field. */
+#define H264_W555(r0, g0, b0, r1, g1, b1) \
+    ( (((u32)(r0) << 23) & 0x7C000000UL) | (((u32)(g0) << 18) & 0x03E00000UL) | \
+      (((u32)(b0) << 13) & 0x001F0000UL) | (((u32)(r1) <<  7) & 0x00007C00UL) | \
+      (((u32)(g1) <<  2) & 0x000003E0UL) |  ((u32)(b1) >>  3) )
+
+/* Clamp table read, with the bias folded into the base pointer. */
+#define H264_CL(v)   (clamp[(v) >> 8])
+
+/* The inner loops use three 16-bit tables instead: gClamp's value, cut to
+   five bits and already moved to its place in a 5-5-5 pixel, so a pixel
+   is three loads and two ORs (no shift, no mask). Built from gClamp, so
+   they cannot disagree with it. 3 x 2 KB. */
+static Boolean gTab555Ready = false;
+static unsigned short gR555[kClampSize], gG555[kClampSize], gB555[kClampSize];
+
+static void BuildRGB555Tables(void)
+{
+    long i;
+    if (gTab555Ready) return;
+    BuildColorTables();
+    for (i = 0; i < kClampSize; i++)
+    {
+        gR555[i] = (unsigned short)(((u32)gClamp[i] >> 3) << 10);
+        gG555[i] = (unsigned short)(((u32)gClamp[i] >> 3) << 5);
+        gB555[i] = (unsigned short)((u32)gClamp[i] >> 3);
+    }
+    gTab555Ready = true;
+}
+
+/* gYTab[y] is 298*(y-16)+128: one mulli instead of a shift and a load. */
+#define H264_YV(y)   ((long)(y) * 298L - 4640L)
+
+/* One 5-5-5 pixel. The table index (v >> 8) is turned into a BYTE offset
+   ((v >> 8) * 2) as (v >> 7) & ~1, which is the same number for every v,
+   negative ones included (v = 256q + r: v >> 7 is 2q or 2q+1). That is
+   srawi + rlwinm + lhzx per component, with no separate add for the base. */
+#define H264_T555(t, v) \
+    (*(const unsigned short *)((const u8 *)(t) + (((v) >> 7) & ~1L)))
+#define H264_P555(yv) \
+    ((u32)H264_T555(tR, (yv) + rv) | (u32)H264_T555(tG, (yv) + gu) | (u32)H264_T555(tB, (yv) + bu))
+
+/* v17f2: one destination row whose address is 2 mod 4. Every 32-bit store
+   must be 4-aligned, so the first pixel goes out as one 16-bit store, the
+   rest as pairs (x, x+1) with x odd, and a last single pixel as a 16-bit
+   store. A pair straddles two chroma columns: pixel x is the second pixel
+   of chroma x>>1, pixel x+1 the first of chroma (x+1)>>1 -- the same
+   (left>>1) + (x>>1) indexing as the v14 reference, so the bytes are the
+   same. The chroma of the second pixel is carried into the next pair. */
+static void H264Row16Mis(u8 *d, const u8 *yRow, const u8 *cbRow, const u8 *crRow, u32 dstW,
+                         const unsigned short *tR, const unsigned short *tG,
+                         const unsigned short *tB)
+{
+    long rv, gu, bu, cbv, crv;
+    u32  x, c;
+
+    if (dstW == 0) return;
+    cbv = cbRow[0]; crv = crRow[0];
+    rv = gRVTab[crv]; gu = gGUTab[cbv] + gGVTab[crv]; bu = gBUTab[cbv];
+    *(unsigned short *)d = H264_BE16(H264_P555(H264_YV(yRow[0])));
+    d += 2;
+    for (x = 1; x + 1 < dstW; x += 2)
+    {
+        u32 w = H264_P555(H264_YV(yRow[x])) << 16;   /* chroma x>>1 */
+        c = (x + 1) >> 1;
+        cbv = cbRow[c]; crv = crRow[c];
+        rv = gRVTab[crv]; gu = gGUTab[cbv] + gGVTab[crv]; bu = gBUTab[cbv];
+        w |= H264_P555(H264_YV(yRow[x + 1]));          /* chroma (x+1)>>1 */
+        *(u32 *)d = H264_BE32(w);
+        d += 4;
+    }
+    if (x < dstW)
+        *(unsigned short *)d = H264_BE16(H264_P555(H264_YV(yRow[x])));
+}
+
+static void CopyPlanarYUVToRGB16G3(H264GlobalsPtr glob, const u8 *yuv,
+                                    CodecDecompressParams *params)
+{
+    u32 srcW, srcH;
+    u32 dstW, dstH;
+    u32 left = 0, top = 0;
+    u32 cropFlag = 0, cropL = 0, cropW = 0, cropT = 0, cropH = 0;
+    H264Src sp;
+    long lumaStride;
+
+    const u8 *yPlane;
+    const u8 *cbPlane;
+    const u8 *crPlane;
+    long chromaStride;
+
+    Ptr  baseAddr;
+    long rowBytes;
+    long originX, originY;
+    u8  *frameBase;
+    u32  yy, pairs;
+    const u8 *clamp;
+    const unsigned short *tR, *tG, *tB;
+
+    if (glob == NULL || !H264_HAVE_DECODER(glob) || yuv == NULL || params == NULL) return;
+
+    H264GetSrc(glob, yuv, &sp);
+    srcW = sp.srcW;
+    srcH = sp.srcH;
+    if (srcW == 0 || srcH == 0) return;
+
+    cropFlag = sp.cropFlag; cropL = sp.cropL; cropW = sp.cropW;
+    cropT = sp.cropT; cropH = sp.cropH;
+    if (cropFlag && cropW > 0 && cropH > 0)
+    {
+        dstW = cropW; dstH = cropH; left = cropL; top = cropT;
+    }
+    else
+    {
+        dstW = srcW;  dstH = srcH;
+    }
+
+    baseAddr = (Ptr)params->dstPixMap.baseAddr;
+    rowBytes = (long)(params->dstPixMap.rowBytes & 0x3FFF);
+    if (baseAddr == NULL || rowBytes <= 0) return;
+
+    {
+        long rectW = (long)params->dstRect.right  - (long)params->dstRect.left;
+        long rectH = (long)params->dstRect.bottom - (long)params->dstRect.top;
+        if (rectW <= 0 || rectH <= 0) return;
+        if ((long)dstW > rectW) dstW = (u32)rectW;
+        if ((long)dstH > rectH) dstH = (u32)rectH;
+    }
+
+    originX = (long)params->dstRect.left - (long)params->dstPixMap.bounds.left;
+    originY = (long)params->dstRect.top  - (long)params->dstPixMap.bounds.top;
+    if (originX < 0 || originY < 0) return;
+
+    {
+        /* v17g: never write outside what QuickTime handed us: the columns left in
+           the row (rowBytes), the pixmap bounds, and what the picture has. */
+        long maxW = (rowBytes >> 1) - originX;
+        long maxH = (long)params->dstPixMap.bounds.bottom - (long)params->dstRect.top;
+        long bw   = (long)params->dstPixMap.bounds.right - (long)params->dstRect.left;
+        if (bw < maxW) maxW = bw;
+        if (maxW < 0) maxW = 0;
+        if (maxH < 0) maxH = 0;
+        if ((long)dstW > maxW) { dstW = (u32)maxW; glob->g3Clamped++; }
+        if ((long)dstH > maxH) { dstH = (u32)maxH; glob->g3Clamped++; }
+        if (left + dstW > srcW) { dstW = (left < srcW) ? srcW - left : 0; glob->g3Clamped++; }
+        if (top + dstH > srcH)  { dstH = (top < srcH) ? srcH - top : 0; glob->g3Clamped++; }
+        if (dstW == 0 || dstH == 0) return;
+    }
+
+    frameBase = (u8 *)baseAddr + originY * rowBytes + originX * 2;
+
+    yPlane  = sp.y;
+    cbPlane = sp.cb;
+    crPlane = sp.cr;
+    chromaStride = (long)sp.cStride;
+    lumaStride = sp.yStride;
+
+    BuildColorTables();
+    BuildRGB555Tables();
+    clamp = gClamp + kClampBias;
+    tR = gR555 + kClampBias;
+    tG = gG555 + kClampBias;
+    tB = gB555 + kClampBias;
+
+    pairs = dstW >> 1;
+    yy = 0;
+
+    while (yy < dstH)
+    {
+        long       cRow  = (long)((yy + top) >> 1);
+        const u8  *cbRow = cbPlane + cRow * chromaStride + (left >> 1);
+        const u8  *crRow = crPlane + cRow * chromaStride + (left >> 1);
+        const u8  *y0    = yPlane + (long)(yy + top) * lumaStride + left;
+        u8        *d0    = frameBase + (long)yy * rowBytes;
+        long rv, gu, bu, yv, ya, yb;
+        u32  xx, n;
+
+        if (((unsigned long)d0 & 2) != 0)
+        {
+            /* ---- v17f2: row address 2 mod 4: 16-bit head, aligned pairs ---- */
+            H264Row16Mis(d0, y0, cbRow, crRow, dstW, tR, tG, tB);
+            yy += 1;
+        }
+        else if (((yy + top) & 1) == 0 && yy + 1 < dstH &&
+                 (((unsigned long)d0 + (unsigned long)rowBytes) & 2) == 0)
+        {
+            /* ---- two rows sharing one chroma row (both rows 4-aligned) ---- */
+            const u8 *y1 = y0 + lumaStride;
+            u8       *d1 = d0 + rowBytes;
+            /* prefetch targets: the next pass's rows, if there is one */
+            Boolean   pf = (Boolean)(yy + 3 < dstH);
+            const u8 *py = y1 + lumaStride;
+            const u8 *pc = cbRow + chromaStride;
+            const u8 *pr = crRow + chromaStride;
+
+            for (xx = 0; xx < pairs; xx += n)
+            {
+                n = pairs - xx;
+                if (n > 16) n = 16;           /* 32 Y bytes = one cache line */
+                if (pf)
+                {
+                    H264_DCBT(py + 2 * xx);
+                    H264_DCBT(py + lumaStride + 2 * xx);
+                    H264_DCBT(pc + xx);
+                    H264_DCBT(pr + xx);
+                }
+#if kH264RGB16Store64
+                if (!glob->g3Store64Off && n > 1 && ((unsigned long)(d0 + 4 * xx) & 7) == 4 &&
+                    ((unsigned long)(d1 + 4 * xx) & 7) == 4)
+                    n = 1;      /* v17g: one 32-bit pair brings both rows to 8-byte alignment */
+                if (!glob->g3Store64Off && ((unsigned long)(d0 + 4 * xx) & 7) == 0 &&
+                    ((unsigned long)(d1 + 4 * xx) & 7) == 0)
+                {
+                    u32 k;
+                    for (k = 0; k + 1 < n; k += 2)
+                    {
+                        union { double d; u32 w[2]; } u0, u1;
+                        u32 j;
+                        for (j = 0; j < 2; j++)
+                        {
+                            const u8 *ya0 = y0 + 2 * (xx + k + j);
+                            const u8 *yb0 = ya0 + lumaStride;
+                            long cb = cbRow[xx + k + j], cr = crRow[xx + k + j];
+                            long y00, y01, y10, y11;
+                            rv = gRVTab[cr];
+                            gu = gGUTab[cb] + gGVTab[cr];
+                            bu = gBUTab[cb];
+                            y00 = H264_YV(ya0[0]); y01 = H264_YV(ya0[1]);
+                            y10 = H264_YV(yb0[0]); y11 = H264_YV(yb0[1]);
+                            u0.w[j] = H264_BE32((H264_P555(y00) << 16) | H264_P555(y01));
+                            u1.w[j] = H264_BE32((H264_P555(y10) << 16) | H264_P555(y11));
+                        }
+                        *(double *)(d0 + 4 * (xx + k)) = u0.d;
+                        *(double *)(d1 + 4 * (xx + k)) = u1.d;
+                    }
+                    if (k == n) continue;
+                    /* one pair left over: fall into the 32-bit loop for it */
+                    xx += k; n -= k;
+                }
+#endif
+                {
+                    const u8 *ya  = y0 + 2 * xx;
+                    const u8 *yb2 = y1 + 2 * xx;
+                    const u8 *cb  = cbRow + xx;
+                    const u8 *cr  = crRow + xx;
+                    u32      *w0  = (u32 *)(d0 + 4 * xx);
+                    u32      *w1  = (u32 *)(d1 + 4 * xx);
+                    u32       k;
+                    for (k = n; k > 0; k--)
+                    {
+                        long c_b = *cb++, c_r = *cr++;
+                        long y00, y01, y10, y11;
+                        rv = gRVTab[c_r];
+                        gu = gGUTab[c_b] + gGVTab[c_r];
+                        bu = gBUTab[c_b];
+                        y00 = H264_YV(ya[0]);  y01 = H264_YV(ya[1]);
+                        y10 = H264_YV(yb2[0]); y11 = H264_YV(yb2[1]);
+                        ya += 2; yb2 += 2;
+                        *w0++ = H264_BE32((H264_P555(y00) << 16) | H264_P555(y01));
+                        *w1++ = H264_BE32((H264_P555(y10) << 16) | H264_P555(y11));
+                    }
+                }
+            }
+            if (dstW & 1)
+            {
+                long c_b = cbRow[pairs], c_r = crRow[pairs];
+                u32  p;
+                rv = gRVTab[c_r];
+                gu = gGUTab[c_b] + gGVTab[c_r];
+                bu = gBUTab[c_b];
+                ya = gYTab[y0[2 * pairs]];
+                yb = gYTab[y1[2 * pairs]];
+                p = H264_W555(0, 0, 0, H264_CL(ya + rv), H264_CL(ya + gu), H264_CL(ya + bu));
+                d0[4 * pairs] = (u8)(p >> 8); d0[4 * pairs + 1] = (u8)p;
+                p = H264_W555(0, 0, 0, H264_CL(yb + rv), H264_CL(yb + gu), H264_CL(yb + bu));
+                d1[4 * pairs] = (u8)(p >> 8); d1[4 * pairs + 1] = (u8)p;
+            }
+            yy += 2;
+        }
+        else
+        {
+            /* ---- one row alone: an odd first picture row, or the last row ---- */
+            u32 *w0 = (u32 *)d0;
+            for (xx = 0; xx < pairs; xx++)
+            {
+                long c_b = cbRow[xx], c_r = crRow[xx];
+                rv = gRVTab[c_r];
+                gu = gGUTab[c_b] + gGVTab[c_r];
+                bu = gBUTab[c_b];
+                ya = gYTab[y0[2 * xx]];
+                yv = gYTab[y0[2 * xx + 1]];
+                w0[xx] = H264_BE32(H264_W555(
+                    H264_CL(ya + rv), H264_CL(ya + gu), H264_CL(ya + bu),
+                    H264_CL(yv + rv), H264_CL(yv + gu), H264_CL(yv + bu)));
+            }
+            if (dstW & 1)
+            {
+                long c_b = cbRow[pairs], c_r = crRow[pairs];
+                u32  p;
+                rv = gRVTab[c_r];
+                gu = gGUTab[c_b] + gGVTab[c_r];
+                bu = gBUTab[c_b];
+                ya = gYTab[y0[2 * pairs]];
+                p = H264_W555(0, 0, 0, H264_CL(ya + rv), H264_CL(ya + gu), H264_CL(ya + bu));
+                d0[4 * pairs] = (u8)(p >> 8); d0[4 * pairs + 1] = (u8)p;
+            }
+            yy += 1;
         }
     }
 }
@@ -1359,6 +1824,20 @@ static void CopyPlanarYUVTo2vuy(H264GlobalsPtr glob, const u8 *yuv,
     crPlane = g.cr;
     chromaStride = (u32)g.cStride;
 
+    {
+        /* v17g: never write outside the pixmap QuickTime handed us (row, bounds, picture). */
+        long maxW = (g.rowBytes >> 1) - g.originX;
+        long maxH = (long)params->dstPixMap.bounds.bottom - (long)params->dstRect.top;
+        long bw   = (long)params->dstPixMap.bounds.right - (long)params->dstRect.left;
+        if (bw < maxW) maxW = bw;
+        if (maxW < 0) maxW = 0;
+        if (maxH < 0) maxH = 0;
+        if ((long)g.dstW > maxW) { g.dstW = (u32)maxW; glob->g3Clamped++; }
+        if ((long)g.dstH > maxH) { g.dstH = (u32)maxH; glob->g3Clamped++; }
+        if (g.left + g.dstW > g.srcW) { g.dstW = (g.left < g.srcW) ? g.srcW - g.left : 0; glob->g3Clamped++; }
+        if (g.top + g.dstH > g.srcH)  { g.dstH = (g.top < g.srcH) ? g.srcH - g.top : 0; glob->g3Clamped++; }
+        if (g.dstW == 0 || g.dstH == 0) return;
+    }
     frameBase = (u8 *)g.baseAddr + g.originY * g.rowBytes + g.originX * 2;
 
     pairs = g.dstW >> 1;
@@ -1617,7 +2096,9 @@ static void NoteBlit(H264GlobalsPtr glob, CodecDecompressParams *params)
    Reported at Close as "STATS avg/max us in blit (after first 8)". */
 static Boolean BlitTimeStart(H264GlobalsPtr glob, UnsignedWide *t0)
 {
-    if (glob->statBandCalls < kStatSkipCalls || !LogEnabled(glob)) return false;
+    /* v17f: G3 mode times every paint (the skip ladder needs it); the
+       statistics still count only what 17c counted. */
+    if (!glob->g3Mode && (glob->statBandCalls < kStatSkipCalls || !LogEnabled(glob))) return false;
     Microseconds(t0);
     return true;
 }
@@ -1630,6 +2111,8 @@ static void BlitTimeEnd(H264GlobalsPtr glob, Boolean timing, const UnsignedWide 
     if (!timing) return;
     Microseconds(&t1);
     us = (unsigned long)(t1.lo - t0->lo);   /* unsigned: wrap-safe */
+    if (glob->g3Mode) glob->g3BlitUs = us;
+    if (glob->statBandCalls < kStatSkipCalls || !LogEnabled(glob)) return;
     glob->statBlitMicros += us;
     if (us > glob->statBlitMaxMicros) glob->statBlitMaxMicros = us;
     glob->statBlitTimed++;
@@ -1646,6 +2129,12 @@ static void BlitPicture(H264GlobalsPtr glob, const u8 *yuv,
         return;
 
     fmt = H264_PIXMAP_FORMAT(params->dstPixMap);
+
+    if (glob->g3Clamped > 0 && !glob->g3ClampLogged)   /* v17g: a writer clamped (any format) */
+    {
+        glob->g3ClampLogged = true;
+        LogNum(glob, "BLIT CLAMPED to the destination (17g), clamps so far", glob->g3Clamped);
+    }
 
     /* Report what QuickTime ACTUALLY handed us, whenever the destination
        CHANGES (poster frame to the screen, then playback offscreen, for
@@ -1692,6 +2181,7 @@ static void BlitPicture(H264GlobalsPtr glob, const u8 *yuv,
         timing = BlitTimeStart(glob, &bt0);
         CopyPlanarYUVToY420(glob, yuv, params);
         glob->statBlitY420++;
+        glob->statOutFmt = 1;
         NoteBlit(glob, params);
         BlitTimeEnd(glob, timing, &bt0);
         return;
@@ -1701,6 +2191,7 @@ static void BlitPicture(H264GlobalsPtr glob, const u8 *yuv,
         timing = BlitTimeStart(glob, &bt0);
         CopyPlanarYUVTo2vuy(glob, yuv, params);
         glob->statBlit2vuy++;
+        glob->statOutFmt = 2;
         NoteBlit(glob, params);
         BlitTimeEnd(glob, timing, &bt0);
         return;
@@ -1712,6 +2203,7 @@ static void BlitPicture(H264GlobalsPtr glob, const u8 *yuv,
         timing = BlitTimeStart(glob, &bt0);
         CopyPlanarYUVToPixMap(glob, yuv, params);
         glob->statBlitRGB32++;
+        glob->statOutFmt = 3;
         NoteBlit(glob, params);
         BlitTimeEnd(glob, timing, &bt0);
         return;
@@ -1724,8 +2216,23 @@ static void BlitPicture(H264GlobalsPtr glob, const u8 *yuv,
     if (params->dstPixMap.pixelSize == 16 && (fmt == 0 || fmt == 16))
     {
         timing = BlitTimeStart(glob, &bt0);
+#if kH264RGB16Fast
+        /* v17f2: the new writer only in G3 mode; G3 off is 17e's code path */
+        if (H264G3On(glob))
+        {
+            CopyPlanarYUVToRGB16G3(glob, yuv, params);   /* bit-exact, faster */
+            if (glob->g3Clamped > 0 && !glob->g3ClampLogged)
+            {
+                glob->g3ClampLogged = true;
+                LogNum(glob, "G3 writer CLAMPED to the destination (17g), clamps so far", glob->g3Clamped);
+            }
+        }
+        else                CopyPlanarYUVToRGB16(glob, yuv, params);
+#else
         CopyPlanarYUVToRGB16(glob, yuv, params);
+#endif
         glob->statBlitRGB16++;
+        glob->statOutFmt = 4;
         NoteBlit(glob, params);
         BlitTimeEnd(glob, timing, &bt0);
         return;
@@ -1927,6 +2434,122 @@ static void LogAppend(H264GlobalsPtr glob, const char *msg)
     while (msg[n] != '\0' && n < 158) { line[n] = msg[n]; n++; }
     line[n++] = '\r';
     LogWrite(glob, line, (long)n);
+}
+
+/* ------------------------------------------------------------------
+   v17f: G3 mode
+   ------------------------------------------------------------------
+   On a G3 (PowerPC 750, no AltiVec) a 640x480 picture decodes in time
+   but painting it does not (Pismo, 500 MHz: 24.5 ms for 32-bit RGB,
+   11.8 ms for our '2vuy' plus QuickTime's own 2vuy -> 16-bit conversion).
+   G3 mode changes two things, both CPU-only:
+
+     1. PreDecompress offers 16-bit RGB (k16BE555PixelFormat) FIRST when
+        the destination it is shown is 16 bits deep, so that in Thousands
+        QuickTime can take our pixels as they are instead of converting
+        '2vuy'. 32-bit destinations get the 17e list unchanged.
+     2. A decode skip ladder (AVCDecLib set_skip): level 1 skips the loop
+        filter on non-reference pictures, level 2 on all pictures. Up one
+        level after kG3UpCalls calls in a row over budget, down one after
+        g3DownNeed calls in a row under 0.7 x budget, at most one change
+        per kG3MinGap calls; see H264G3Step. The paint-skip ladder of
+        v14-17e (H264LatePolicy) stays as it is.
+
+   On or off, once per instance: a file "H264 G3 Mode" next to the log
+   (share:H264 G3 Mode in the VM, else Desktop Folder:H264 G3 Mode on the
+   boot volume), whose first character is 0 (off), 1 (on) or 2 (auto).
+   No file, or anything else in it, means auto: on exactly when the CPU
+   has no AltiVec. So a G4 (the VM) can be forced into G3 behaviour with
+   a file holding "1", and a G3 forced back to 17e behaviour with "0".
+   With G3 mode off, 17f decodes, offers and paints exactly as 17e did. */
+#ifndef kG3ModeFileC
+#define kG3ModeFileC      "share:H264 G3 Mode"
+#endif
+#ifndef kG3ModeFallbackName
+#define kG3ModeFallbackName "\pH264 G3 Mode"
+#endif
+
+/* v17f2: skips a UTF-8 BOM and leading spaces, tabs, CR, LF; the first
+   character after them decides ('0' off, '1' on, '2' auto; anything else
+   is auto too, -1). *nRead: bytes read (-1 unreadable); *first: the byte
+   that decided (-1 none). */
+static short H264ReadModeFile(const FSSpec *spec, long *nRead, long *first, long *noS64)
+{
+    short         refNum;
+    long          count = 16, i = 0;
+    unsigned char buf[16];
+    OSErr         err;
+    short         r = -1;
+
+    *nRead = -1; *first = -1; *noS64 = 0;
+    if (FSpOpenDF(spec, fsRdPerm, &refNum) != noErr) return -1;
+    err = FSRead(refNum, &count, buf);
+    FSClose(refNum);
+    if (err != noErr && err != eofErr) count = 0;     /* eofErr: a short file, count is valid */
+    if (count < 0 || count > 16) count = 0;
+    *nRead = count;
+    if (count >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) i = 3;
+    while (i < count && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i < count)
+    {
+        *first = (long)buf[i];
+        if (i + 1 < count && (buf[i + 1] == 'n' || buf[i + 1] == 'N')) *noS64 = 1;   /* v17g */
+        if (buf[i] == '0') r = 0;
+        else if (buf[i] == '1') r = 1;
+        else if (buf[i] == '2') r = 2;
+    }
+    return r;
+}
+
+static void H264G3Decide(H264GlobalsPtr glob)
+{
+    Str255 path;
+    FSSpec spec;
+    short  n, vRefNum;
+    long   dirID;
+    Boolean altivec;
+    long    rdN = -1, rdFirst = -1, rdNoS64 = 0;
+
+    if (glob == NULL || glob->g3Decided) return;
+    glob->g3Decided = true;
+    glob->g3Setting = -1;
+    glob->g3Applied = -1;
+    glob->g3DownNeed = 0;
+
+    n = LogCStrLen(kG3ModeFileC);
+    path[0] = (unsigned char)n;
+    BlockMoveData(kG3ModeFileC, path + 1, n);
+    if (FSMakeFSSpec(0, 0, path, &spec) == noErr)
+        glob->g3Setting = H264ReadModeFile(&spec, &rdN, &rdFirst, &rdNoS64);
+    else if (FindFolder(kOnSystemDisk, kDesktopFolderType, kDontCreateFolder,
+                        &vRefNum, &dirID) == noErr &&
+             FSMakeFSSpec(vRefNum, dirID, kG3ModeFallbackName, &spec) == noErr)
+        glob->g3Setting = H264ReadModeFile(&spec, &rdN, &rdFirst, &rdNoS64);
+
+    {
+        long resp = 0;   /* as H264HasAltiVec, which only the AVCDecLib build has */
+        altivec = (Boolean)(Gestalt('ppcf', &resp) == noErr && (resp & (1L << 4)) != 0);
+    }
+    if (glob->g3Setting == 0)      glob->g3Mode = false;
+    else if (glob->g3Setting == 1) glob->g3Mode = true;
+    else                           glob->g3Mode = (Boolean)!altivec;
+
+    LogNum(glob, "G3 mode (17f): \"H264 G3 Mode\" file says (-1 none, 0 off, 1 on, 2 auto)",
+           (long)glob->g3Setting);
+    LogNum(glob, "G3 mode (17f2): file bytes read (-1 no file/unreadable)", rdN);
+    LogNum(glob, "G3 mode (17f2): first significant byte (after BOM/blanks; -1 none)", rdFirst);
+    LogNum(glob, "G3 mode (17f): CPU has AltiVec", (long)altivec);
+    glob->g3Store64Off = (Boolean)(rdNoS64 != 0);
+    LogNum(glob, "G3 mode (17f): ON", (long)glob->g3Mode);
+    LogNum(glob, "G3 mode (17g): RGB16 64-bit stores (1 on; compiled switch and 'n' after the digit)",
+           (long)(kH264RGB16Store64 && !glob->g3Store64Off));
+}
+
+static Boolean H264G3On(H264GlobalsPtr glob)
+{
+    if (glob == NULL) return false;
+    if (!glob->g3Decided) H264G3Decide(glob);
+    return glob->g3Mode;
 }
 
 /* ------------------------------------------------------------------
@@ -2219,6 +2842,7 @@ static Boolean H264HasAltiVec(void)
     if (Gestalt('ppcf', &resp) != noErr) return false;
     return (Boolean)((resp & (1L << 4)) != 0);
 }
+
 
 /* Find AVCDecLib and its 8 entry points. Once per instance: a CFM
    connection belongs to the process that made it, and QuickTime opens
@@ -2550,6 +3174,8 @@ static int H264AvOpen(H264GlobalsPtr glob)
     glob->avLastPocValid = false;
     if (glob->avc != NULL && glob->av.set_delay != NULL && glob->avDelay > 0)
         H264_AVQ(glob).set_delay(glob->avc, glob->avDelay);
+    /* v17f: a new context starts with no skip; keep the G3 level (G3 mode only) */
+    if (glob->avc != NULL && glob->g3Mode && glob->g3Level > 0) H264ApplySkip(glob);
     return glob->avc != NULL;
 }
 
@@ -2636,6 +3262,14 @@ static int FeedParameterSetsAvc(H264GlobalsPtr glob, const u8 *avcC, u32 avcCSiz
     glob->avcCSize = (long)avcCSize;
 
     glob->avAltiVec = H264HasAltiVec() && ((H264GetSP() & 15) == 0);
+    /* v17f2: G3 forced on (file = 1) on an AltiVec CPU: init() already takes
+       flags (AVCDEC_FLAG_ALTIVEC), so leave the flag out: the VM then decodes
+       as a G3 does. No new library call. */
+    if (glob->avAltiVec && H264G3On(glob) && glob->g3Setting == 1)
+    {
+        glob->avAltiVec = false;
+        LogAppend(glob, "G3 forced on an AltiVec CPU: library AltiVec OFF (no AVCDEC_FLAG_ALTIVEC at init)");
+    }
     if (!H264AvOpen(glob))
     {
         glob->unsupportedStream = true;
@@ -3224,14 +3858,29 @@ negotiate:
             OSType *list = *glob->wantedPixelTypes;
 
             short   k    = 0;
+            /* v17f, G3 mode: in front of everything when the destination
+               is 16 bits deep. Measured on the Pismo with 17e: in
+               Thousands QuickTime took '2vuy' (the first entry it could
+               convert to the screen) and converted it to 16-bit itself;
+               in Millions it took 32-bit RGB although y420 and 2vuy came
+               first -- it prefers an entry that IS the destination's
+               format. With 16 first, it is both first and the
+               destination's own format. A 32-bit (or any non-16-bit)
+               destination gets the 17e list, byte for byte. */
+            /* v17f2: same rule as BlitPicture: pixelSize 16 and format 0 or 16 */
+            Boolean rgb16First = (Boolean)(H264G3On(glob) && p->dstPixMap.pixelSize == 16 &&
+                                           (H264_PIXMAP_FORMAT(p->dstPixMap) == 0 ||
+                                            H264_PIXMAP_FORMAT(p->dstPixMap) == 16));
 
+            glob->g3Rgb16First = rgb16First;
+            if (rgb16First) list[k++] = (OSType)16;   /* k16BE555PixelFormat */
             list[k++] = kYUV420CodecType;        /* 'y420' */
             list[k++] = k422YpCbCr8CodecType;    /* '2vuy' */
 #if kOfferRGB16
             /* Experiment (v14): 16-bit RGB, big-endian 5-5-5, which is
                the value 16 (k16BE555PixelFormat). The handle has room
                for it: five entries. */
-            list[k++] = (OSType)16;
+            if (!rgb16First) list[k++] = (OSType)16;
 #endif
 #if kOfferRGB32
             list[k++] = (OSType)k32ARGBPixelFormat;
@@ -3245,6 +3894,13 @@ negotiate:
             p->capabilities->wantedPixelSize = 0;
 
             VLogAppend(glob, "PreDecompress: offered y420 / 2vuy / 32-bit RGB");
+            if (glob->g3Mode)
+            {
+                LogNum(glob, "G3 PreDecompress: destination pixelSize", (long)p->dstPixMap.pixelSize);
+                LogNum(glob, "G3 PreDecompress: destination pixelFormat", (long)H264_PIXMAP_FORMAT(p->dstPixMap));
+                LogAppend(glob, rgb16First ? "G3 PreDecompress: offered 16-bit RGB / y420 / 2vuy / 32-bit RGB"
+                                           : "G3 PreDecompress: offered y420 / 2vuy / 32-bit RGB (17e list)");
+            }
         }
         else
         {
@@ -3317,11 +3973,12 @@ static void OutputOnePicture(H264GlobalsPtr glob, u8 *pic, CodecDecompressParams
     }
 #endif
     if (glob->noDeblock) glob->statNoDeblockPics++;
+    if (glob->g3Mode && glob->g3Level > 0) glob->statG3SkipPics++;
     if (LogEnabled(glob))
     {
         UnsignedWide now;
         Microseconds(&now);
-        StatNotePicture(glob, (unsigned long)now.lo);
+        StatNotePicture(glob, (unsigned long)now.hi, (unsigned long)now.lo);
     }
 }
 
@@ -3597,6 +4254,199 @@ static void H264ScanSample(const u8 *p, u32 size, u32 lengthSize,
     *disposable = (Boolean)(slices > 0 && refSlices == 0);
 }
 
+#if H264_BACKEND_AVCDEC
+/* v17f: hand the library the loop-filter skip both ladders want: the
+   17e ladder's noDeblock (level 1) and the G3 level, whichever is higher.
+   With G3 mode off g3Level is 0 and this makes exactly the calls 17e
+   made: set_skip(1,0) when noDeblock goes on, set_skip(0,0) when it goes
+   off. skip_frame (the second argument) is never anything but 0. */
+static void H264ApplySkip(H264GlobalsPtr glob)
+{
+    long lf = glob->noDeblock ? 1 : 0;
+    {
+        long gl = glob->g3Level > 2 ? 2 : glob->g3Level;   /* v17g: levels 3, 4 decode like 2 */
+        if (gl > lf) lf = gl;
+    }
+    if (glob->av.set_skip == NULL || glob->avc == NULL) return;
+    glob->g3SkipDirty = false;
+    H264_AVQ(glob).set_skip(glob->avc, lf, 0);
+    glob->g3Applied = lf;
+}
+
+/* v17f: the G3 decode skip ladder. Called once per BandDecompress call,
+   after it, in G3 mode only, with the AVCDecLib backend only.
+
+   The cost of a frame is this call's library decode time plus the most
+   recent paint (whether or not this call painted): what one shown frame
+   costs. The budget is the frame's duration from syncFrameTime (33.4 ms
+   if QuickTime gives none). A call is OVER if the cost exceeds the budget
+   or the self-made clock says we are late (kLateMs); UNDER if the cost is
+   below 0.7 x budget and we are not late. Calls that decoded nothing are
+   ignored.
+
+     up one level    after kG3UpCalls OVER calls in a row
+     down one level  after g3DownNeed UNDER calls in a row (60 to start)
+     never two changes less than kG3MinGap calls apart
+
+   No flapping: if a step up comes within kG3FlapWindow calls of a step
+   down, the step down was premature, and g3DownNeed doubles (to at most
+   kG3DownMax) -- each oscillation makes the next one twice as slow, so
+   the schedule settles. Deterministic: the same costs give the same
+   levels (proven against the simulated clock in tools/host). */
+#define kG3UpCalls      8
+#define kG3DownCalls    60
+#define kG3DownMax      960
+#define kG3MinGap       15
+#define kG3FlapWindow   120
+#define kG3MaxLevel     4   /* v17g: 3 = L3a (drop 1/2 of disposable samples), 4 = L3b (drop all) */
+
+static void H264G3Step(H264GlobalsPtr glob, CodecDecompressParams *params)
+{
+    unsigned long budget = 33367UL, cost;
+    Boolean       late, over, under;
+    long          from = glob->g3Level;
+
+    if (!glob->g3Mode || !glob->g3Decoded) return;
+    if (glob->av.set_skip == NULL)
+    {
+        /* v17f2: no set_skip in this library: the ladder stays at level 0 */
+        if (!glob->g3NoSkipLogged)
+        {
+            glob->g3NoSkipLogged = true;
+            LogAppend(glob, "G3 ladder unavailable (no set_skip)");
+        }
+        return;
+    }
+    if (glob->g3DownNeed <= 0) glob->g3DownNeed = kG3DownCalls;
+    glob->g3Calls++;
+    glob->g3SinceChange++;
+    if (glob->g3Level >= 0 && glob->g3Level <= 4) glob->statG3LevelCalls[glob->g3Level]++;
+
+    if (params->syncFrameTime != NULL && params->syncFrameTime->scale > 0 &&
+        params->syncFrameTime->duration > 0)
+    {
+        unsigned long d = (unsigned long)params->syncFrameTime->duration;
+        unsigned long sc = (unsigned long)params->syncFrameTime->scale;
+        /* d * 1000000 / sc without overflowing 32 bits */
+        unsigned long b = (d / sc) * 1000000UL + ((d % sc) * 1000UL / sc) * 1000UL;
+        if (b >= 5000UL && b <= 500000UL) budget = b;
+    }
+    cost  = glob->g3DecUs + glob->g3BlitUs;
+    late  = (Boolean)(glob->curLateOk && glob->curLateMs >= kLateMs);
+    over  = (Boolean)(cost > budget || late);
+    under = (Boolean)(!late && cost * 10UL < budget * 7UL);
+
+    if (over)       { glob->g3OverStreak++;  glob->g3UnderStreak = 0; }
+    else if (under) { glob->g3UnderStreak++; glob->g3OverStreak  = 0; }
+    else            { glob->g3OverStreak = 0; glob->g3UnderStreak = 0; }
+
+    if (glob->g3SinceChange < kG3MinGap) return;
+
+    if (glob->g3Level < kG3MaxLevel && glob->g3OverStreak >= kG3UpCalls &&
+        (glob->g3Level < 2 || glob->g3DispSeen > 0))   /* v17g: L3 only if disposable samples exist */
+    {
+        if (glob->g3EverDown && glob->g3Calls - glob->g3LastDownCall <= kG3FlapWindow &&
+            glob->g3DownNeed < kG3DownMax)
+        {
+            glob->g3DownNeed *= 2;
+            glob->statG3Backoffs++;
+        }
+        glob->g3Level++;
+        glob->statG3Ups++;
+    }
+    else if (glob->g3Level > 0 && glob->g3UnderStreak >= glob->g3DownNeed)
+    {
+        glob->g3Level--;
+        glob->statG3Downs++;
+        glob->g3EverDown = true;
+        glob->g3LastDownCall = glob->g3Calls;
+    }
+    else return;
+
+    glob->g3OverStreak = glob->g3UnderStreak = 0;
+    glob->g3SinceChange = 0;
+    if (glob->g3Level > glob->statG3MaxLevel) glob->statG3MaxLevel = glob->g3Level;
+    glob->g3DropAcc = 0;
+    H264ApplySkip(glob);
+    if (LogEnabled(glob))
+    {
+        LogNum(glob, from < glob->g3Level ? "G3 skip level UP to" : "G3 skip level DOWN to", glob->g3Level);
+        LogNum(glob, "  ... at controller call", (long)glob->g3Calls);
+        LogNum(glob, "  ... cost us (decode + last paint)", (long)cost);
+        LogNum(glob, "  ... budget us", (long)budget);
+        LogNum(glob, "  ... lateness ms", glob->curLateOk ? glob->curLateMs : -1L);
+        LogNum(glob, "  ... calls needed to step down now", glob->g3DownNeed);
+    }
+}
+
+/* v17f2: a seek/loop/scrub (H264AvJump): the picture sequence restarts, so
+   the ladder starts afresh: streaks and the cooldown to zero, the next step
+   is not judged a flap (g3EverDown off: the flap test needs it), level 0
+   (the key frame is decoded with the full loop filter). g3DownNeed stays:
+   the hysteresis learnt so far is kept. */
+static void H264G3SeekReset(H264GlobalsPtr glob)
+{
+    long from;
+    if (!glob->g3Mode || !glob->g3Decided) return;
+    from = glob->g3Level;
+    glob->g3OverStreak = glob->g3UnderStreak = 0;
+    glob->g3SinceChange = 0;
+    glob->g3EverDown = false;
+    glob->statG3Seeks++;
+    glob->g3DropAcc = 0;
+    if (glob->g3Level != 0)
+    {
+        glob->g3Level = 0;
+        glob->g3SkipDirty = true;   /* v17g: set_skip(0) is handed over right before the next decode */
+    }
+    if (LogEnabled(glob)) LogNum(glob, "G3 seek: ladder reset to level 0, was", from);
+}
+
+/* v17g: classify a jump seen by H264AvJump. Catch-up (QuickTime decoding forward to
+   catch up with the sound): flagged codecConditionCatchUpDiff on this call or on one of
+   the last kG3CatchUpWin calls, or a forward jump of less than kG3SeekSecs of movie
+   time. The ladder level is KEPT. Seek: backward, or forward kG3SeekSecs or more
+   without catch-up flags: the ladder is reset (17f2). known: the distance is valid;
+   dist: |jump| in units of 1/unitsPerSec (frame-number fallback: frames, 30 per s). */
+#define kG3CatchUpWin   8L
+#define kG3SeekSecs     3UL
+static void H264G3Jump(H264GlobalsPtr glob, CodecDecompressParams *params,
+                       Boolean known, Boolean fwd, unsigned long dist, unsigned long unitsPerSec)
+{
+    Boolean flagged, nearFwd, catchUp;
+    long    ms = 0;
+
+    if (!glob->g3Mode || !glob->g3Decided) return;
+    flagged = (Boolean)((params->conditionFlags & codecConditionCatchUpDiff) != 0 ||
+                        (glob->g3LastCatchUpCall != 0 &&
+                         glob->bandCalls - glob->g3LastCatchUpCall <= kG3CatchUpWin));
+    nearFwd = (Boolean)(known && fwd && unitsPerSec > 0 && dist < unitsPerSec * kG3SeekSecs);
+    catchUp = (Boolean)(flagged || nearFwd);
+    if (known && unitsPerSec > 0) ms = (long)((double)dist * 1000.0 / (double)unitsPerSec);
+    if (!fwd) ms = -ms;
+    if (catchUp)
+    {
+        glob->statG3JumpsCatchUp++;
+        if (LogEnabled(glob))
+        {
+            LogNum(glob, "G3 jump class: CATCH-UP, level kept at", glob->g3Level);
+            LogNum(glob, "  ... flagged catch-up (1) / forward under 3 s (1)", (long)flagged * 10L + (long)nearFwd);
+            LogNum(glob, "  ... jump ms (negative: backward; 0 unknown)", known ? ms : 0L);
+        }
+    }
+    else
+    {
+        glob->statG3JumpsSeek++;
+        if (LogEnabled(glob))
+        {
+            LogNum(glob, "G3 jump class: SEEK, level was", glob->g3Level);
+            LogNum(glob, "  ... jump ms (negative: backward; 0 unknown)", known ? ms : 0L);
+        }
+        H264G3SeekReset(glob);
+    }
+}
+#endif
+
 /* The decision. Pure bookkeeping on the instance's state: no clock, no
    QuickTime, so the host harness can drive it with any sequence of
    lateness values. */
@@ -3638,7 +4488,7 @@ static int H264LatePolicy(H264GlobalsPtr glob, long lateMs,
         {
             glob->noDeblock = false;
 #if H264_BACKEND_AVCDEC
-            if (glob->av.set_skip != NULL && glob->avc != NULL) H264_AVQ(glob).set_skip(glob->avc, 0, 0);
+            H264ApplySkip(glob);   /* 17e: set_skip(0, 0); G3 level kept */
 #else
             h264bsdSetSkipDeblocking(glob->h264, 0);
 #endif
@@ -3685,7 +4535,7 @@ static int H264LatePolicy(H264GlobalsPtr glob, long lateMs,
     {
         glob->noDeblock = true;
 #if H264_BACKEND_AVCDEC
-        H264_AVQ(glob).set_skip(glob->avc, 1, 0);
+        H264ApplySkip(glob);       /* 17e: set_skip(1, 0) */
 #else
         h264bsdSetSkipDeblocking(glob->h264, 1);
 #endif
@@ -3770,7 +4620,8 @@ static void H264TraceCall(H264GlobalsPtr glob, CodecDecompressParams *params,
 static Boolean H264AvJump(H264GlobalsPtr glob, CodecDecompressParams *params)
 {
     const ICMFrameTimeInfo *st = params->syncFrameTime;
-    Boolean jump = false;
+    Boolean jump = false, jKnown = false, jFwd = false;
+    unsigned long jDist = 0, jUnits = 30UL;
     if (st != NULL && st->scale > 0)
     {
         /* v17c: ImageCodec.h: struct ICMFrameTimeInfo { wide startTime;
@@ -3786,7 +4637,17 @@ static Boolean H264AvJump(H264GlobalsPtr glob, CodecDecompressParams *params)
            multiple of 2^32 units would be missed. */
         unsigned long lo = (unsigned long)st->startTime.lo;
         if (glob->avHaveNext && (lo != glob->avNextLo || (long)st->scale != glob->avNextScale))
+        {
+            unsigned long fw = (lo - glob->avNextLo) & 0xFFFFFFFFUL;
             jump = true;
+            jUnits = (unsigned long)st->scale;
+            if ((long)st->scale == glob->avNextScale)
+            {
+                jKnown = true;
+                jFwd = (Boolean)(fw < 0x80000000UL);
+                jDist = jFwd ? fw : ((0UL - fw) & 0xFFFFFFFFUL);
+            }
+        }
         glob->avNextLo    = (lo + (unsigned long)st->duration) & 0xFFFFFFFFUL;
         glob->avNextScale = (long)st->scale;
         glob->avHaveNext  = (Boolean)(st->duration > 0);
@@ -3795,9 +4656,17 @@ static Boolean H264AvJump(H264GlobalsPtr glob, CodecDecompressParams *params)
     {
         glob->avHaveNext = false;
         if (params->frameNumber != 0 && glob->avPrevFrameNumber != 0)
+        {
             jump = (Boolean)(params->frameNumber != glob->avPrevFrameNumber + 1);
+            if (jump)
+            {
+                long df = (long)params->frameNumber - (glob->avPrevFrameNumber + 1);
+                jKnown = true; jFwd = (Boolean)(df > 0); jDist = (unsigned long)(df > 0 ? df : -df);
+            }
+        }
     }
     glob->avPrevFrameNumber = (long)params->frameNumber;
+    if (jump) H264G3Jump(glob, params, jKnown, jFwd, jDist, jUnits);   /* v17g: classify, then maybe reset */
     return jump;
 }
 
@@ -3929,6 +4798,10 @@ static ComponentResult BandDecompressWork(H264GlobalsPtr glob,
     glob->bandCalls++;
 
     picsBefore = glob->picsOut;
+    (void)H264G3On(glob);          /* v17f: decided once, normally in PreDecompress */
+    glob->g3DecUs   = 0;
+    glob->g3Decoded = false;
+    glob->curLateOk = false;
     glob->skipBlitThisCall = false;
     glob->tracedThisCall   = false;
 
@@ -3939,6 +4812,8 @@ static ComponentResult BandDecompressWork(H264GlobalsPtr glob,
         long          lateMs = H264LatenessMs(glob, params, &timed, &dueLo, &nowLo);
 
         if (timed) glob->statTimedFrames++;
+        glob->curLateMs = lateMs;
+        glob->curLateOk = timed;
 
 #if kH264LatenessPolicy
         if (params->conditionFlags & codecConditionCatchUpDiff)
@@ -3957,6 +4832,7 @@ static ComponentResult BandDecompressWork(H264GlobalsPtr glob,
                picture can never freeze while frames are being decoded.
                The decoder's output is unaffected. */
             glob->statCatchUpCalls++;
+            glob->g3LastCatchUpCall = glob->bandCalls;   /* v17g */
             if (glob->blitSkips < kMaxBlitSkips) action = kActDecodeNoBlit;
         }
         else
@@ -3967,6 +4843,32 @@ static ComponentResult BandDecompressWork(H264GlobalsPtr glob,
         }
 #endif
         H264TraceCall(glob, params, dueLo, nowLo, lateMs, action);
+    }
+#endif
+
+#if H264_BACKEND_AVCDEC
+    /* v17g: G3 mode, level 3 (L3a) / 4 (L3b): do not decode a fraction of the
+       DISPOSABLE samples (every slice nal_ref_idc 0, no IDR): nothing refers to
+       them, so no later picture changes; the call returns as a dropped call
+       (QuickTime keeps the last picture). Bresenham: L3a drops every second
+       disposable sample, L3b all of them. Never a reference sample, never a
+       one-byte tail sample. */
+    if (glob->g3Mode && glob->avc != NULL && params->bufferSize > 1 && params->data != NULL)
+    {
+        Boolean sIDR, sDisp, curDisp;
+        H264ScanSample((const u8 *)params->data, (u32)params->bufferSize, glob->lengthSize, &sIDR, &sDisp);
+        curDisp = (Boolean)(sDisp && !sIDR);
+        if (curDisp) glob->g3DispSeen++;
+        if (curDisp && glob->g3Level >= 3 && action != kActDrop)
+        {
+            glob->g3DropAcc += (glob->g3Level >= 4) ? 2 : 1;
+            if (glob->g3DropAcc >= 2)
+            {
+                glob->g3DropAcc -= 2;
+                glob->statG3BDrops++;
+                action = kActDrop;
+            }
+        }
     }
 #endif
 
@@ -4058,6 +4960,14 @@ static ComponentResult BandDecompressWork(H264GlobalsPtr glob,
                 glob->avLastPocValid = false;
                 glob->avHavePrevSample = false;   /* v17c */
                 glob->statResets++;
+                if (glob->curLateOk)
+                {
+                    long lm = glob->curLateMs;
+                    if (glob->statRstLateN == 0 || lm < glob->statRstLateMin) glob->statRstLateMin = lm;
+                    if (glob->statRstLateN == 0 || lm > glob->statRstLateMax) glob->statRstLateMax = lm;
+                    glob->statRstLateSum += (unsigned long)lm;
+                    glob->statRstLateN++;
+                }
                 avFlags |= 2;
             }
             else
@@ -4092,8 +5002,40 @@ static ComponentResult BandDecompressWork(H264GlobalsPtr glob,
         }
         BlockMoveData(d, glob->avBuf, (Size)n);
         memset(glob->avBuf + n, 0, kAvPad);
+        if (glob->g3SkipDirty) H264ApplySkip(glob);   /* v17g: after the reset, before the decode */
         memset(&pic, 0, sizeof(pic));
-        r = H264_AV(glob).decode_sample(glob->avc, glob->avBuf, n, &pic);
+        {
+            /* v17e-stats: time the library call alone. Only while logging
+               and after the first kStatSkipCalls calls, like the other timings. */
+            UnsignedWide dt0, dt1;
+            Boolean      dstat = (Boolean)(LogEnabled(glob) && glob->statBandCalls >= kStatSkipCalls);
+            Boolean      dtime = (Boolean)(dstat || glob->g3Mode);   /* v17f: G3 mode times every decode */
+            if (dtime) Microseconds(&dt0);
+            r = H264_AV(glob).decode_sample(glob->avc, glob->avBuf, n, &pic);
+            if (dtime)
+            {
+                Microseconds(&dt1);
+                glob->g3DecUs  += (unsigned long)(dt1.lo - dt0.lo);
+                glob->g3Decoded = true;
+            }
+            if (dstat)
+            {
+                Boolean       sIDR, sDisp;
+                unsigned long dus;
+                dus = (unsigned long)(dt1.lo - dt0.lo);   /* unsigned: wrap-safe */
+                H264ScanSample(d, (u32)n, glob->lengthSize, &sIDR, &sDisp);
+                if (sDisp)
+                {
+                    glob->statDecNonN++; glob->statDecNonMicros += dus;
+                    if (dus > glob->statDecNonMax) glob->statDecNonMax = dus;
+                }
+                else
+                {
+                    glob->statDecRefN++; glob->statDecRefMicros += dus;
+                    if (dus > glob->statDecRefMax) glob->statDecRefMax = dus;
+                }
+            }
+        }
         if (r < 0) { glob->statDecodeErrors++; glob->avHavePrevSample = false; }
         else
         {
@@ -4440,7 +5382,29 @@ pascal ComponentResult H264CodecBandDecompress(H264GlobalsPtr glob,
     }
 #endif
 
+#if kH264LatenessPolicy || kH264TimingTrace
+    /* v17f: QuickTime's own time between our calls: from the previous
+       call's return to this call's start. Gaps of half a second or more
+       (pause, stepping, the poster frame) are not counted. Only while
+       logging, from clock readings 17e already made. */
+    if (logging && glob != NULL && glob->scHaveReturn && glob->statBandCalls >= kStatSkipCalls)
+    {
+        unsigned long gap = (unsigned long)(t0.lo - glob->scReturnLo);
+        if (gap < kStatRunGapMicros)
+        {
+            glob->statGapN++;
+            glob->statGapMicros += gap;
+            glob->statGapMicrosD += (double)gap;
+            if (gap > glob->statGapMax) glob->statGapMax = gap;
+        }
+    }
+#endif
+
     result = BandDecompressWork(glob, params);
+
+#if H264_BACKEND_AVCDEC
+    if (glob != NULL && glob->g3Mode) H264G3Step(glob, params);
+#endif
 
 #if kH264LatenessPolicy || kH264TimingTrace
     /* When this call returned: the self-made clock measures how long
@@ -4477,12 +5441,12 @@ pascal ComponentResult H264CodecBandDecompress(H264GlobalsPtr glob,
    not everything since the component was loaded. */
 static void LogPlaybackStats(H264GlobalsPtr glob)
 {
-    unsigned long wallMicros, runPics, runMicros, runCentis;
+    unsigned long runPics, runMicros, runCentis, wallMs, wallCentis;
 
     if (glob == NULL || glob->statPictures == 0) return;
     if (!LogEnabled(glob)) return;
 
-    LogAppend(glob, "=== H264 Decoder v17d: playback statistics ===");
+    LogAppend(glob, "=== H264 Decoder v17g: playback statistics ===");
     LogNum(glob, "STATS pictures shown", (long)glob->statPictures);
     LogNum(glob, "STATS BandDecompress calls", (long)glob->statBandCalls);
     LogNum(glob, "STATS calls that repeated the last picture", (long)glob->statRepeats);
@@ -4497,6 +5461,12 @@ static void LogPlaybackStats(H264GlobalsPtr glob)
     LogNum(glob, "STATS blits to 16-bit RGB", (long)glob->statBlitRGB16);
     if (glob->statBlitOther > 0)
         LogNum(glob, "STATS blits to an UNHANDLED format", (long)glob->statBlitOther);
+    /* v17f: the destination of the last paint. */
+    LogAppend(glob, glob->statOutFmt == 1 ? "STATS output format: y420" :
+                    glob->statOutFmt == 2 ? "STATS output format: 2vuy" :
+                    glob->statOutFmt == 3 ? "STATS output format: 32-bit RGB" :
+                    glob->statOutFmt == 4 ? "STATS output format: 16-bit RGB" :
+                                            "STATS output format: none");
     if (glob->statTimedCalls > 0)
     {
         LogNum(glob, "STATS avg us per call (after first 8)",
@@ -4509,10 +5479,32 @@ static void LogPlaybackStats(H264GlobalsPtr glob)
                (long)(glob->statBlitMicros / glob->statBlitTimed));
         LogNum(glob, "STATS max us in blit (after first 8)", (long)glob->statBlitMaxMicros);
     }
+    if (glob->statDecRefN > 0)
+    {
+        LogNum(glob, "STATS decode calls, reference samples (after first 8)", (long)glob->statDecRefN);
+        LogNum(glob, "STATS avg us in library decode, reference", (long)(glob->statDecRefMicros / glob->statDecRefN));
+        LogNum(glob, "STATS max us in library decode, reference", (long)glob->statDecRefMax);
+    }
+    if (glob->statDecNonN > 0)
+    {
+        LogNum(glob, "STATS decode calls, disposable samples (after first 8)", (long)glob->statDecNonN);
+        LogNum(glob, "STATS avg us in library decode, disposable", (long)(glob->statDecNonMicros / glob->statDecNonN));
+        LogNum(glob, "STATS max us in library decode, disposable", (long)glob->statDecNonMax);
+    }
+    if (glob->statRstLateN > 0)
+    {
+        LogNum(glob, "RESET resets with a lateness", (long)glob->statRstLateN);
+        LogNum(glob, "RESET lateness ms at reset, min", glob->statRstLateMin);
+        LogNum(glob, "RESET lateness ms at reset, avg", (long)(glob->statRstLateSum / glob->statRstLateN));
+        LogNum(glob, "RESET lateness ms at reset, max", glob->statRstLateMax);
+    }
 
-    wallMicros = glob->statLastPicLo - glob->statFirstPicLo;   /* unsigned: wrap-safe */
-    LogNum(glob, "STATS wall ms first->last picture, incl. pauses",
-           (long)(wallMicros / 1000UL));
+    /* v17f2: the wall time from the full 64-bit clock (a 32-bit difference wraps at 71.6 min) */
+    wallMs = H264WideDiff((u32)glob->statFirstPicHi, (u32)glob->statFirstPicLo,
+                          (u32)glob->statLastPicHi, (u32)glob->statLastPicLo, 1000UL);
+    wallCentis = H264WideDiff((u32)glob->statFirstPicHi, (u32)glob->statFirstPicLo,
+                              (u32)glob->statLastPicHi, (u32)glob->statLastPicLo, 10000UL);
+    LogNum(glob, "STATS wall ms first->last picture, incl. pauses", (long)wallMs);
 
     /* The longest run, counting the one still in progress. */
     runPics   = glob->statBestRunPics;
@@ -4529,6 +5521,47 @@ static void LogPlaybackStats(H264GlobalsPtr glob)
     if (runCentis > 0 && runPics > 1)
         LogNum(glob, "STATS playback run fps x100",
                (long)(((runPics - 1) * 10000UL) / runCentis));
+
+    /* v17f: what reached the destination, per wall second (first to last
+       picture, pauses included): the painted frame rate. "playback run
+       fps" above counts decoded pictures, painted or not. */
+    {
+        unsigned long blits = glob->statBlitY420 + glob->statBlit2vuy +
+                              glob->statBlitRGB32 + glob->statBlitRGB16;
+        LogNum(glob, "STATS blits (all formats)", (long)blits);
+        if (wallCentis > 0)
+            LogNum(glob, "STATS painted fps x100 (blits / wall seconds)",
+                   (long)H264Fps100((u32)blits, (u32)wallCentis));
+    }
+    if (glob->statGapN > 0)
+    {
+        LogNum(glob, "STATS calls with a gap measured (after first 8)", (long)glob->statGapN);
+        LogNum(glob, "STATS avg us between calls (QuickTime's own time)",
+               (long)(glob->statGapMicrosD / (double)glob->statGapN));
+        LogNum(glob, "STATS max us between calls", (long)glob->statGapMax);
+    }
+    LogNum(glob, "G3 mode", (long)glob->g3Mode);
+    if (glob->g3Mode)
+    {
+        LogNum(glob, "G3 offered 16-bit RGB first (last PreDecompress)", (long)glob->g3Rgb16First);
+        LogNum(glob, "G3 skip level at close", glob->g3Level);
+        LogNum(glob, "G3 skip level highest", glob->statG3MaxLevel);
+        LogNum(glob, "G3 skip level ups", (long)glob->statG3Ups);
+        LogNum(glob, "G3 skip level downs", (long)glob->statG3Downs);
+        LogNum(glob, "G3 step-down backoffs (flap guard)", (long)glob->statG3Backoffs);
+        LogNum(glob, "G3 ladder resets at seeks (17f2)", (long)glob->statG3Seeks);
+        LogNum(glob, "G3 calls at level 0", (long)glob->statG3LevelCalls[0]);
+        LogNum(glob, "G3 calls at level 1", (long)glob->statG3LevelCalls[1]);
+        LogNum(glob, "G3 calls at level 2", (long)glob->statG3LevelCalls[2]);
+        LogNum(glob, "G3 calls at level 3 (L3a, drop 1/2 disposable) (17g)", (long)glob->statG3LevelCalls[3]);
+        LogNum(glob, "G3 calls at level 4 (L3b, drop all disposable) (17g)", (long)glob->statG3LevelCalls[4]);
+        LogNum(glob, "G3 disposable samples not decoded (17g)", (long)glob->statG3BDrops);
+        LogNum(glob, "G3 disposable samples seen (17g)", (long)glob->g3DispSeen);
+        LogNum(glob, "G3 jumps classed catch-up (level kept) (17g)", (long)glob->statG3JumpsCatchUp);
+        LogNum(glob, "G3 jumps classed seek (ladder reset) (17g)", (long)glob->statG3JumpsSeek);
+        LogNum(glob, "G3 writer clamps to the destination (17g)", glob->g3Clamped);
+        LogNum(glob, "G3 pictures decoded at level 1 or 2", (long)glob->statG3SkipPics);
+    }
 
     /* What the lateness policy saw and did. "calls with a frame time"
        at zero means QuickTime never gave us a usable clock and the
