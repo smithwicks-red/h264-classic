@@ -10,6 +10,15 @@ C decoder, wrapped as a QuickTime image decompressor component and built with
 CodeWarrior Pro 8.3 under Mac OS 9. As far as we know nothing else like it
 exists for Mac OS 9.
 
+## 1.1: H.264 `.mp4` files open directly
+
+**H264 Classic 1.1** adds a movie importer to the same `H264 Decoder` file: an H.264
+`.mp4` or `.m4v` now opens and plays in QuickTime Player 6 with File > Open or a
+double-click, AAC sound included, with no rewrapping. The 1.0 decoder below is unchanged.
+Fragmented MP4 (DASH/CMAF) is refused. See [`docs/RELEASE_NOTES-1.1.md`](docs/RELEASE_NOTES-1.1.md)
+and the design in [`docs/MP4-IMPORTER.md`](docs/MP4-IMPORTER.md). Upgrading: remove
+`H264 Decoder 1.0` from Extensions, put in `H264 Decoder 1.1`, keep `AVCDecLib`.
+
 ## 1.0: one decoder for G3 and G4
 
 **H264 Classic 1.0** plays **Baseline, Main and High profile** H.264 (8-bit 4:2:0,
@@ -63,8 +72,11 @@ The sections below also cover the older h264bsd decoder (v15) and its tools.
 | **mp4fixer** (application) | from the v14 kit | Converts a standard `.mp4` into a `.mov` QuickTime 6 will open, with sound. |
 | **H264 Stream** (application) | 1.2 | **Experimental.** Plays an `.mp4` straight from a plain `http://` address. |
 
-Ready-to-use binaries are in the release assets as BinHex (`.hqx`) files. Decode them on
-the Mac with StuffIt Expander.
+Ready-to-use binaries are in the release assets as BinHex (`.hqx`) files (no zip). Decode
+them on the Mac with StuffIt Expander. 1.1 comes as `H264 Classic 1.1.image.hqx`, a Disk
+Copy image with everything (both Extensions files, READ ME FIRST and the release notes),
+and `H264 Decoder 1.1.hqx`, the decoder alone for people upgrading from 1.0 who already
+have AVCDecLib.
 
 ## Requirements
 
@@ -91,10 +103,9 @@ the Mac with StuffIt Expander.
   fetch `https://` media. H264 Stream fetches only the movie's index over
   `http://` and lets QuickTime stream the rest; if a server redirects to
   https it stops and says "This item needs HTTPS".
-- **Standard `.mp4` files need converting** with mp4fixer first.
-  QuickTime 6's MPEG-4 importer predates H.264 and throws away the part of
-  the file the decoder needs (error -8971). mp4fixer makes QuickTime use its
-  movie parser instead, and fixes the AAC sound description.
+- **1.1 opens standard `.mp4` files directly.** Under 1.0 they needed converting with
+  mp4fixer first: QuickTime 6's MPEG-4 importer predates H.264 and throws away the part of
+  the file the decoder needs (error -8971). 1.1's importer replaces it for H.264 files.
 - **Speed on a G3.** On a 500 MHz PowerBook G3, 320x240 is fine; 640x480 Main/High paints
   about 9-12 frames per second (screen-write bound), with the skip levels trading
   sharpness and frames for smoothness. Prefer 320x240 to 480x360 on a G3.
@@ -112,27 +123,19 @@ the Mac with StuffIt Expander.
 
 ## Known issues
 
-### `.mp4` files fail with QuickTime error -8971
+### Fragmented `.mp4` files are refused (1.1)
 
-QuickTime 6 opens `.mp4` files with its own MPEG-4 importer, which
-predates H.264. That importer builds the video track but drops the
-`avcC` box, which holds the stream's setup data (SPS/PPS). Without it
-the decoder cannot start, and QuickTime reports **-8971**
-(`codecExtensionNotFoundErr`).
+With 1.1, a normal H.264 `.mp4` opens directly (the old QuickTime error -8971 is gone;
+it came from Apple's MPEG-4 importer, which predates H.264 and dropped the `avcC` box).
+**Fragmented MP4** (DASH segments, some web downloads) is not supported: QuickTime
+reports that it could not find a movie. Rewrap it without re-encoding on any computer
+with ffmpeg:
 
-The video itself is fine; only the container needs changing. Any of
-these works:
+`ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`
 
-- **On a modern machine:** rewrap without re-encoding:
-  `ffmpeg -i movie.mp4 -c copy -f mov movie.mov`
-- **On the Mac:** run the file through `mp4fixer`, which writes a
-  QuickTime-friendly `.mov` (brand patch plus an AAC sound
-  description QuickTime 6 understands).
-- **Export** the movie as a QuickTime `.mov` from a newer QuickTime
-  or another tool.
-
-Simply renaming `.mp4` to `.mov` is **not** enough: QuickTime's MOV
-parser also checks the file's `ftyp` brand and rejects the file.
+(or `-f mov out.mov`). Also in 1.1: local files only (use Classic Media Center for
+streaming), and `.m4a` audio-only files are left to Apple's importer. With 1.0 or earlier,
+`.mp4` files still need `mp4fixer` or an `ffmpeg -c copy -f mov` rewrap.
 
 ### Performance on G3 machines
 
@@ -188,6 +191,16 @@ the QuickTime 6 SDK for Mac OS from a classic Mac software archive.
    `python3 tools/kit/make_onefile.py "H264 Decoder" OUTDIR`
    (it adds the `'thng'` resource and points the code fragment at the
    dispatcher; see its header).
+
+### H264 Decoder 1.1 (1.0 plus the `.mp4` importer)
+
+Build the 1.0 project below, and add three more files to it: `codec-src/MP4Import.c`,
+`codec-src/MP4ImportCore.c` and `codec-src/AVCReorder.c` (with `codec-src` on the access
+path). `H264Codec.c` does not change. Wrap the PEF with
+`H264_THNG_VERSION=0x00010011 python3 tools/kit/make_onefile.py <pef> OUTDIR "H264 Decoder 1.1"`,
+which makes the importer the file's main entry and adds its three `'eat '` components.
+Full steps: [`docs/MP4-IMPORTER-BUILD.md`](docs/MP4-IMPORTER-BUILD.md). Host tests:
+`tools/mp4import/` (`sh make_media.sh`, then `sh run_all.sh`).
 
 ### H264 Decoder 1.0 (build 17g, AVCDecLib backend)
 

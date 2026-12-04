@@ -90,7 +90,10 @@ def parse_idump(raw):
 
 def rsrc_from_rdump(text):
     """Compile ClassicVirtio/DeRez-style Rez text to a binary fork."""
-    import macresources
+    try:
+        import macresources
+    except ImportError:          # the kit ships a minimal copy
+        import macresources_min as macresources
     resources = list(macresources.parse_rez_code(text))
     if not resources:
         return b''
