@@ -1,3 +1,7 @@
+/* Copyright (c) 2026 Smithwicks (https://github.com/smithwicks-red)
+   Part of H264 Classic: https://github.com/smithwicks-red/h264-classic
+   SPDX-License-Identifier: MIT -- see the LICENSE file in the repository.
+   Keep this notice in all copies or substantial portions of this file. */
 /*
     AVCReorder.h -- "Design A" sample-table rewrite for H.264 movies with
     B-frames, so that QuickTime 6 (which feeds samples in decode order and

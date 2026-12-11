@@ -1,3 +1,7 @@
+/* Copyright (c) 2026 Smithwicks (https://github.com/smithwicks-red)
+   Part of H264 Classic: https://github.com/smithwicks-red/h264-classic
+   SPDX-License-Identifier: MIT -- see the LICENSE file in the repository.
+   Keep this notice in all copies or substantial portions of this file. */
 /*
     H264Stream.c  --  "H264 Stream": play an H.264 + AAC .mp4 straight
                       off the web in QuickTime Player 6 on Mac OS 9

@@ -1,3 +1,7 @@
+/* Copyright (c) 2026 Smithwicks (https://github.com/smithwicks-red)
+   Part of H264 Classic: https://github.com/smithwicks-red/h264-classic
+   SPDX-License-Identifier: MIT -- see the LICENSE file in the repository.
+   Keep this notice in all copies or substantial portions of this file. */
 /*
     AVCProfile.c -- see AVCProfile.h. Moved unchanged from mc_core.c
     (the small helpers it needs, and section e). Strict C89.

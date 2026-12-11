@@ -1,3 +1,7 @@
+/* Copyright (c) 2026 Smithwicks (https://github.com/smithwicks-red)
+   Part of H264 Classic: https://github.com/smithwicks-red/h264-classic
+   SPDX-License-Identifier: MIT -- see the LICENSE file in the repository.
+   Keep this notice in all copies or substantial portions of this file. */
 /* AVCDecAPI.h -- the H264 Decoder component's view of AVCDecLib (MIT, ours).
    AVCDecLib is a separate CFM shared library ('shlb', LGPL, FFmpeg 0.8.15).
    This header only describes its 14 C entry points (8 since 0x00080F01, 6 since 0x00080F02) so the component can

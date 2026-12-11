@@ -1,3 +1,7 @@
+/* Copyright (c) 2026 Smithwicks (https://github.com/smithwicks-red)
+   Part of H264 Classic: https://github.com/smithwicks-red/h264-classic
+   SPDX-License-Identifier: MIT -- see the LICENSE file in the repository.
+   Keep this notice in all copies or substantial portions of this file. */
 /*
     GetMovie.c  --  fetch an HTTPS movie straight onto this Mac,
                     patched on the way in so QuickTime will play it
