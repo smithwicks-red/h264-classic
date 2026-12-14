@@ -137,6 +137,30 @@ with ffmpeg:
 streaming), and `.m4a` audio-only files are left to Apple's importer. With 1.0 or earlier,
 `.mp4` files still need `mp4fixer` or an `ffmpeg -c copy -f mov` rewrap.
 
+### Freezes when video plays with AAC sound (being investigated)
+
+Reported on real hardware: some Macs freeze when a film plays with **AAC sound** together
+with its video. On our PowerBook G3 (Pismo, Mac OS 9.1) the whole machine locks up (white
+or frozen screen; even the programmer's switch does nothing). Testing narrowed it down:
+
+- H.264 video with no sound: plays fine. AAC sound on its own: plays fine.
+- H.264 video **with** AAC sound: hangs. MPEG-4 video (Apple's own decoder) with AAC
+  sound: **also hangs**.
+
+So it is not RAM, heat or the H.264 decoder itself (an earlier note here guessed RAM or
+heat; testing ruled both out). Our working theory is that QuickTime's AAC sound
+decoding, which runs at interrupt time, stalls when the processor is fully busy decoding
+video. We are also checking whether QuickTime Player freezes seen on an iBook G3 and a
+Mac mini G4 (both films had AAC sound) are the same problem.
+
+This is being investigated for a future release; the fixes under consideration include
+converting AAC to plain PCM sound before playback and a dedicated AAC decoder.
+
+**If it happens to you, please report it in this repository's Issues**: which Mac, Mac OS
+and QuickTime versions, RAM and QuickTime Player's memory size, colour depth, which film
+(and whether it has sound), and the log files if you have them. Logs can contain your IP
+address inside YouTube links: remove it before posting.
+
 ### Performance on G3 machines
 
 On a G3 (no AltiVec), 640-wide Main/High-profile video sits right
@@ -146,10 +170,9 @@ with G3 mode on, or re-encode to about 480×270 (or 512×288 Baseline).
 
 ### Other
 
-- Our test Pismo locked up several times after long full-load playback, also with
-  QuickTime's own MPEG-4 decoder and after playback had ended; we believe it is that
-  machine (RAM or heat) and are checking. If 1.0 misbehaves on a G3 where 17f did not,
-  put `1n` in an `H264 G3 Mode` file (turns off the 64-bit stores) and send a report.
+- Lock-ups during playback: see "Freezes when video plays with AAC sound" above. If 1.0
+  misbehaves on a G3 where 17f did not, put `1n` in an `H264 G3 Mode` file (turns off the
+  64-bit stores) and send a report.
 - v15 (h264bsd) only: after a seek that lands exactly on a key frame, the following frames
   up to the next key frame can show small decoding errors.
 
